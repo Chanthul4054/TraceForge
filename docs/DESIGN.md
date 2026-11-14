@@ -518,6 +518,9 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | D3: Chrome 157 launches over a pipe, answers CDP, closes cleanly, profile deleted | `cargo test -p tf-capture --test browser launches` | passed; first reply 232 ms |
 | 2026-11-15 | D16: dropping a running browser kills it and deletes its profile | `cargo test -p tf-capture --test browser dropping` | passed |
 | 2026-11-15 | **A24**: recorder killed with TerminateProcess; orphan browser gone; next start removes its profile; a running recorder's profile untouched | `cargo test -p tf-capture --test browser recorder_killed -- --nocapture` | passed; orphan browser gone after 439 ms |
+| 2026-11-15 | Increment 4, D3: async CDP client over the pipe; 200 concurrent calls resolve; replies matched to their calls | `cargo test -p tf-capture --test cdp` | 7 passed |
+| 2026-11-15 | A21 (client half): a call to a suspended Chrome returns `Timeout` at its deadline, leaves no pending entry, and the client works again after resume | `cargo test -p tf-capture --test cdp hung_browser -- --nocapture` | passed; returned after 1002 ms with a 1 s timeout |
+| 2026-11-15 | Cancelled call leaves nothing behind; killed browser fails waiting calls immediately and ends the event stream | `cargo test -p tf-capture --test cdp -- cancelled killed` | passed; waiting call released 1259 ms after kill |
 
 **Not yet evidenced** (no row, so not done): A13 budgets with the production pipeline, A14 30-minute soak, A21 hung browser, A22 stalled body, A23 streaming, A25 integration part (quarantine and export block), A26 rapid clicks, A9 seeded-secret scan through the production writer.
 
