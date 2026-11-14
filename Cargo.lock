@@ -137,12 +137,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tf-analyze"
+version = "0.1.0"
+dependencies = [
+ "tf-model",
+]
+
+[[package]]
 name = "tf-capture"
 version = "0.1.0"
 dependencies = [
  "base64",
  "serde",
  "serde_json",
+ "tf-analyze",
  "tf-capture",
  "tf-model",
  "tokio",

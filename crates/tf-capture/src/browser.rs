@@ -123,6 +123,17 @@ impl Browser {
         false
     }
 
+    /// Exit code, waiting up to a second for the process to finish exiting. Returns nothing if it is still running.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        for _ in 0..50 {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

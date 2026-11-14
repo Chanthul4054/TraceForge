@@ -40,6 +40,15 @@ function api(req, res, u, p, body) {
   if (p === '/api/nocontent') { res.writeHead(204); return res.end(); }
   if (p === '/api/big') return json(res, 200, { pad: 'y'.repeat(3 * 1024 * 1024) });
   if (p === '/api/bin') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); return res.end(require('crypto').randomBytes(10240)); }
+  // Added for the production test suite (increment 5).
+  if (p === '/api/stall') { res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"partial":'); if (q.get('ms')) setTimeout(() => res.end('1}'), +q.get('ms')); return; } // never ends unless ?ms= is given
+  if (p === '/api/sse') {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+    let n = 0;
+    const send = () => { res.write(`data: {"n":${n},"sent":${Date.now()}}\n\n`); if (++n < 5) setTimeout(send, 100); else res.end(); };
+    return send();
+  }
+  if (p === '/api/reflect') return json(res, 200, { youSent: body });
   json(res, 404, { error: 'unknown' });
 }
 

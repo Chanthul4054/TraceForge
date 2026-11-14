@@ -57,6 +57,9 @@ pub struct Action {
     pub field_name: String,
     pub url: String,
     pub top_frame: bool,
+    /// When the page finished dispatching the event (page clock, ms). A request that starts between the
+    /// action time and this was issued synchronously by the action. `None` if the page never reported it.
+    pub task_end_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +94,8 @@ pub struct Exchange {
     pub body: BodyState,
     pub completion: Completion,
     pub attribution: Attribution,
+    /// Wall-clock end of the response, when Chrome reported one. The record's `wall_ms` is the request start.
+    pub ended_ms: Option<f64>,
 }
 
 /// Why a response body is or is not present. A missing body is never represented as an empty one.
@@ -116,7 +121,9 @@ pub enum Completion {
     Failed { error: String },
     Redirect,
     UnreadByPage,
+    /// The page had the response (at least its headers) when its document was navigated away.
     CutOffByNavigation,
+    /// The page never received a response. The browser may have: `status` is then set.
     CancelledBeforeResponse,
     OpenAtSessionEnd,
 }
@@ -183,7 +190,7 @@ mod tests {
             request_id: "r1".into(), resource_type: "Fetch".into(), method: "POST".into(), url: "http://a.test/api/x".into(),
             req_headers: Headers::from([("content-type".into(), "application/json".into())]), req_body: Some("{}".into()),
             status: Some(201), res_headers: Headers::new(), mime: "application/json".into(), res_body: Some("{\"id\":1}".into()),
-            body: BodyState::Captured, completion: Completion::Finished, attribution,
+            body: BodyState::Captured, completion: Completion::Finished, attribution, ended_ms: Some(1794666839900.0),
         }
     }
     fn roundtrip(event: Event) {
@@ -197,7 +204,7 @@ mod tests {
         roundtrip(Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "Chrome/157".into(), target_url: "http://a.test".into() });
         roundtrip(Event::Navigation { url: "http://a.test/".into() });
         roundtrip(Event::Action(Action {
-            action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true,
+            action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, task_end_ms: Some(1794666839812.0),
             locators: vec![Locator::Label { name: "Password".into(), unique: true }, Locator::Css { value: "#password".into(), unique: true },
                            Locator::TestId { value: "pw".into(), unique: false }, Locator::Role { role: "textbox".into(), name: "Password".into(), unique: true }],
         }));

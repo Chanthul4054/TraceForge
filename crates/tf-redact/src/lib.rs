@@ -406,7 +406,7 @@ mod tests {
             req_body: Some(json!({"username": "demo", "password": LOW}).to_string()), status: Some(200),
             res_headers: Headers::from([("Set-Cookie".into(), format!("sid={S}; HttpOnly")), ("X-CSRF-Token".into(), S.into())]),
             mime: "application/json".into(), res_body: Some(json!({"token": S, "user": {"name": "demo"}}).to_string()),
-            body: BodyState::Captured, completion: Completion::Finished, attribution: Attribution::Unanalyzed,
+            body: BodyState::Captured, completion: Completion::Finished, attribution: Attribution::Unanalyzed, ended_ms: None,
         };
         r.exchange(&mut e);
         let sealed = r.seal(&Record { seq: 1, wall_ms: 1.0, event: Event::Exchange(e) });
@@ -420,7 +420,7 @@ mod tests {
     #[test] fn secret_action_never_carries_a_value() {
         let mut r = Redactor::new();
         // Hostile or buggy page: marks the field secret but sends the value anyway.
-        let mut a = Action { action: ActionKind::Fill, locators: vec![], value: Some(LOW.into()), secret: true, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true };
+        let mut a = Action { action: ActionKind::Fill, locators: vec![], value: Some(LOW.into()), secret: true, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, task_end_ms: None };
         r.action(&mut a);
         assert_eq!(a.value, None);
     }
