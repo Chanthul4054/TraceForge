@@ -1,0 +1,144 @@
+{
+  "checks": [
+    {
+      "check": "action delivered: typing, top document",
+      "detail": "fill:Username@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "action delivered: password field",
+      "detail": "fill:Password@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "action delivered: click",
+      "detail": "click:signin@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "action delivered: click",
+      "detail": "click:load@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "action delivered: link click that navigates",
+      "detail": "click:Go to page 2@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "action delivered: after navigation",
+      "detail": "click:echo@http://localhost:4417/page2.html",
+      "pass": true
+    },
+    {
+      "check": "action delivered: same-origin iframe",
+      "detail": "click:framebtn@http://localhost:4417/frame.html",
+      "pass": true
+    },
+    {
+      "check": "cross-origin iframe is detectable so the recording can be flagged",
+      "detail": "action delivered: false; separate iframe target visible: true",
+      "pass": true
+    },
+    {
+      "check": "action delivered: after reload",
+      "detail": "click:echo@http://localhost:4417/page2.html",
+      "pass": true
+    },
+    {
+      "check": "action delivered: after history.back",
+      "detail": "click:load@http://localhost:4417/",
+      "pass": true
+    },
+    {
+      "check": "recorder never sends the typed password",
+      "detail": "raw binding payloads contain no password; fill is marked secret with a null value",
+      "pass": true
+    },
+    {
+      "check": "raw CDP stream contained every seeded secret (test is not vacuous)",
+      "detail": "sightings per secret: {\"refresh\": 4, \"sid\": 25, \"csrf\": 15, \"password\": 2, \"apikey\": 1, \"token\": 13}",
+      "pass": true
+    },
+    {
+      "check": "0 seeded secrets in persisted session data (raw, URL-encoded, base64, UTF-16)",
+      "detail": "1 file(s), 30 records scanned; hits: []",
+      "pass": true
+    },
+    {
+      "check": "every persisted record is valid JSON after redaction",
+      "detail": "30 records",
+      "pass": true
+    },
+    {
+      "check": "Chromium profile (which holds real cookies/storage) is deleted at session end",
+      "detail": "deleted in Some(22) ms; before deletion it held 2 seeded-secret hit(s)",
+      "pass": true
+    }
+  ],
+  "data": {
+    "actions_received_in_order": [
+      "fill:Username@http://localhost:4417/",
+      "fill:Password@http://localhost:4417/",
+      "click:signin@http://localhost:4417/",
+      "click:load@http://localhost:4417/",
+      "click:Go to page 2@http://localhost:4417/",
+      "click:echo@http://localhost:4417/page2.html",
+      "click:framebtn@http://localhost:4417/frame.html",
+      "click:echo@http://localhost:4417/page2.html",
+      "click:load@http://localhost:4417/"
+    ],
+    "chromium_profile_scan": {
+      "files": 179,
+      "secrets_found": [
+        "csrf in Default\\Session Storage\\000003.log (utf16)",
+        "token in Default\\Session Storage\\000003.log (utf16)"
+      ]
+    },
+    "cross_origin_iframe_action_delivered": false,
+    "distinct_secret_values_replaced": 8,
+    "placeholder_occurrences_on_disk": 52,
+    "sample_redacted_login_exchange": {
+      "body_state": "ok",
+      "kind": "exchange",
+      "method": "POST",
+      "mime": "application/json",
+      "note": "",
+      "req_body": "{\"password\":\"{{secret:7}}\",\"username\":\"demo\"}",
+      "req_headers": {
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "en-US,en;q=0.9",
+        "connection": "keep-alive",
+        "content-length": "53",
+        "content-type": "application/json",
+        "host": "localhost:4417",
+        "origin": "http://localhost:4417",
+        "referer": "http://localhost:4417/",
+        "sec-ch-ua": "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\"",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36"
+      },
+      "res_body": "{\"apiKey\":\"{{secret:1}}\",\"refreshToken\":\"{{secret:2}}\",\"token\":\"{{secret:3}}\",\"user\":{\"name\":\"demo\"}}",
+      "res_headers": {
+        "cache-control": "no-store",
+        "connection": "keep-alive",
+        "content-type": "application/json",
+        "date": "Sat, 14 Nov 2026 16:12:41 GMT",
+        "keep-alive": "timeout=5",
+        "set-cookie": "sid={{secret:4}}; HttpOnly; Path=/\ntheme={{secret:5}}; Path=/",
+        "transfer-encoding": "chunked",
+        "x-csrf-token": "{{secret:6}}"
+      },
+      "status": 200,
+      "type": "Fetch",
+      "url": "http://localhost:4417/api/login?cause=signin",
+      "wall_ms": 1794672761358.233
+    }
+  },
+  "spike": "spike2"
+}

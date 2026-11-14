@@ -1,0 +1,50 @@
+{
+  "checks": [
+    {
+      "check": "recorder adds < 2 ms per action",
+      "detail": "0.010 ms added per click (2000 clicks x 2 rounds)",
+      "pass": true
+    },
+    {
+      "check": "soak: no exchange lost, all bodies stored",
+      "detail": "server sent 5000, stored with body 5000, unparsable lines 0",
+      "pass": true
+    },
+    {
+      "check": "recorder process stays under 250 MB",
+      "detail": "peak working set 117.7 MB",
+      "pass": true
+    }
+  ],
+  "data": {
+    "burst_40_requests_2.2MB_ms": {
+      "baseline_median": 13.8,
+      "baseline_p95": 16.6,
+      "capture_median": 17.4,
+      "capture_p95": 18.3,
+      "median_overhead_pct": 26.1
+    },
+    "page_load_ms": {
+      "baseline_median": 11.6,
+      "baseline_p95": 12.8,
+      "capture_median": 12.1,
+      "capture_p95": 13.1,
+      "median_overhead_pct": 4.3,
+      "runs_each": 30
+    },
+    "recorder_cost_per_click_ms": {
+      "added": 0.01,
+      "baseline": 0.001,
+      "with_recorder": 0.011
+    },
+    "soak": {
+      "recorder_peak_working_set_mb": 117.7,
+      "recorder_working_set_mb": 52.4,
+      "requests": 5000,
+      "requests_per_second": 887.0,
+      "seconds": 5.6,
+      "session_file_mb": 14.6
+    }
+  },
+  "spike": "perf-network-mode"
+}

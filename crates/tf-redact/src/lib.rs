@@ -1,0 +1,440 @@
+//! Redaction (DESIGN.md D7, D17). Pure: no I/O.
+//!
+//! Three layers:
+//! 1. Labelled and pattern rules (sensitive names, auth headers, cookies, token shapes).
+//! 2. Unknown high-entropy values are redacted whether labelled or not.
+//! 3. `finalize`: a last pass over the whole session with every secret learned during it.
+//!
+//! The session writer accepts only `Redacted`, which can be built only by `Redactor::seal`.
+use base64::Engine;
+use regex::{Captures, Regex};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use tf_model::{Action, Exchange, Headers};
+
+/// A serialized record that has passed the redactor. The field is private: there is no other constructor.
+pub struct Redacted(String);
+impl Redacted {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+pub fn unpct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && s.is_char_boundary(i + 1) && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn b64(s: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// Shorter secrets are replaced where labelled but not hunted elsewhere: hunting "4921" would shred ordinary text.
+const MIN_TRACK: usize = 8;
+/// Unknown values: at least this long, containing a letter and a digit, with at least this entropy.
+const OPAQUE_MIN_LEN: usize = 20;
+const OPAQUE_MIN_ENTROPY: f64 = 3.5;
+
+fn entropy(s: &str) -> f64 {
+    let mut counts = [0usize; 256];
+    s.bytes().for_each(|b| counts[b as usize] += 1);
+    let n = s.len() as f64;
+    counts.iter().filter(|&&c| c > 0).map(|&c| { let p = c as f64 / n; -p * p.log2() }).sum()
+}
+
+fn looks_opaque(t: &str) -> bool {
+    t.len() >= OPAQUE_MIN_LEN && t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().any(|b| b.is_ascii_alphabetic()) && entropy(t) >= OPAQUE_MIN_ENTROPY
+}
+
+pub struct Redactor {
+    ids: HashMap<String, usize>,
+    known: Vec<(String, String)>, // (literal to hunt, placeholder), longest first
+    key_re: Regex,
+    token_res: Vec<Regex>,
+    param_re: Regex,
+    userinfo_re: Regex,
+    multipart_re: Regex,
+    opaque_re: Regex,
+}
+
+impl Default for Redactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Redactor {
+    pub fn new() -> Self {
+        let r = |s: &str| Regex::new(s).unwrap();
+        Redactor {
+            ids: HashMap::new(),
+            known: Vec::new(),
+            key_re: r(r"(?i)passw|pwd|secret|token|api[-_]?key|authorization|credential|session[-_]?id|^sid$|cookie|csrf|xsrf|signature|private[-_]?key|ssn|card[-_]?num|cvv|^otp$|^pin$"),
+            token_res: vec![
+                r(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), // JWT
+                r(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})"),       // auth scheme + credential
+                r(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}"),            // Stripe-style
+                r(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),                            // GitHub
+                r(r"\bAKIA[0-9A-Z]{16}\b"),                                    // AWS access key id
+                r(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),                          // Slack
+            ],
+            param_re: r(r#"([?&;]|^)([A-Za-z0-9_.\-\[\]%]+)=([^&#;\s"'<>]*)"#),
+            userinfo_re: r(r"://([^/\s:@]+):([^/\s@]+)@"),
+            multipart_re: r(r#"(?i)(name="([^"]+)"[^\r\n]*(?:\r?\n[^\r\n]+)*\r?\n\r?\n)([^\r\n]*)"#),
+            // No '/', '.', ':' in the class, so URLs, hostnames, paths and timestamps split into short pieces.
+            opaque_re: r(r"[A-Za-z0-9_\-]{20,}={0,2}"),
+        }
+    }
+
+    pub fn secrets_seen(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Stable placeholder per distinct value; registers the value and its encodings for hunting everywhere else.
+    fn ph(&mut self, value: &str) -> String {
+        let n = self.ids.len() + 1;
+        let id = *self.ids.entry(value.to_string()).or_insert(n);
+        let ph = format!("{{{{secret:{id}}}}}");
+        if value.len() >= MIN_TRACK && id == n {
+            let js = serde_json::to_string(value).unwrap();
+            for v in [value.to_string(), pct(value), b64(value), js[1..js.len() - 1].to_string()] {
+                if !self.known.iter().any(|(k, _)| *k == v) {
+                    self.known.push((v, ph.clone()));
+                }
+            }
+            self.known.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        }
+        ph
+    }
+
+    fn scrub(&self, s: &str) -> String {
+        let mut out = s.to_string();
+        for (v, ph) in &self.known {
+            if out.contains(v.as_str()) {
+                out = out.replace(v.as_str(), ph);
+            }
+        }
+        out
+    }
+
+    /// Free text: token shapes, sensitive `name=value` pairs, URL userinfo, unknown high-entropy values,
+    /// then every secret already known.
+    pub fn text(&mut self, s: &str) -> String {
+        let mut out = s.to_string();
+        for re in self.token_res.clone() {
+            let found: Vec<String> = re.captures_iter(&out).map(|c| c.get(1).unwrap_or(c.get(0).unwrap()).as_str().to_string()).collect();
+            for f in found {
+                let ph = self.ph(&f);
+                out = out.replace(&f, &ph);
+            }
+        }
+        let (param_re, key_re, user_re, opaque_re) = (self.param_re.clone(), self.key_re.clone(), self.userinfo_re.clone(), self.opaque_re.clone());
+        out = param_re
+            .replace_all(&out, |c: &Captures| {
+                if key_re.is_match(&unpct(&c[2])) && !c[3].is_empty() && !c[3].starts_with("{{secret:") {
+                    let ph = self.ph(&unpct(&c[3]));
+                    self.ph(&c[3]);
+                    format!("{}{}={}", &c[1], &c[2], ph)
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned();
+        out = user_re.replace_all(&out, |c: &Captures| format!("://{}:{}@", &c[1], self.ph(&c[2]))).into_owned();
+        // Layer 2: conservative default for values nothing above recognised.
+        out = opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned();
+        self.scrub(&out)
+    }
+
+    pub fn url(&mut self, u: &str) -> String {
+        self.text(u)
+    }
+
+    pub fn header(&mut self, name: &str, value: &str) -> String {
+        let n = name.to_ascii_lowercase();
+        match n.as_str() {
+            "authorization" | "proxy-authorization" => {
+                let (scheme, cred) = value.split_once(' ').unwrap_or(("", value));
+                self.ph(value);
+                let ph = self.ph(cred.trim());
+                if scheme.is_empty() { ph } else { format!("{scheme} {ph}") }
+            }
+            "cookie" => value.split(';').map(|kv| self.cookie_pair(kv)).collect::<Vec<_>>().join(";"),
+            // CDP joins multiple Set-Cookie headers with newlines.
+            "set-cookie" => value
+                .split('\n')
+                .map(|line| {
+                    let mut parts = line.splitn(2, ';');
+                    let first = self.cookie_pair(parts.next().unwrap_or(""));
+                    match parts.next() { Some(attrs) => format!("{first};{attrs}"), None => first }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ if self.key_re.is_match(&n) => self.ph(value),
+            _ => self.text(value),
+        }
+    }
+
+    fn cookie_pair(&mut self, kv: &str) -> String {
+        match kv.split_once('=') {
+            Some((k, v)) if !v.is_empty() => format!("{}={}", k, self.ph(v)),
+            _ => kv.to_string(),
+        }
+    }
+
+    fn headers(&mut self, h: &Headers) -> Headers {
+        h.iter().map(|(k, v)| (k.to_ascii_lowercase(), self.header(k, v))).collect()
+    }
+
+    pub fn json(&mut self, v: &mut Value, force: bool) {
+        match v {
+            Value::Object(m) => {
+                for (k, val) in m.iter_mut() {
+                    let sens = force || self.key_re.is_match(k);
+                    match val {
+                        Value::String(s) if sens => *val = Value::String(self.ph(s)),
+                        Value::Number(n) if sens => *val = Value::String(self.ph(&n.to_string())),
+                        _ => self.json(val, sens),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| self.json(x, force)),
+            Value::String(s) if force => *v = Value::String(self.ph(s)),
+            Value::String(s) => *v = Value::String(self.body("", s)),
+            _ => {}
+        }
+    }
+
+    /// A body, or any string that may itself be JSON, a form, multipart, or plain text.
+    pub fn body(&mut self, mime: &str, s: &str) -> String {
+        let t = s.trim_start();
+        if t.starts_with('{') || t.starts_with('[') {
+            if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+                self.json(&mut v, false);
+                return self.scrub(&v.to_string());
+            }
+        }
+        if mime.contains("multipart") || s.contains("Content-Disposition: form-data") {
+            let (re, key_re) = (self.multipart_re.clone(), self.key_re.clone());
+            let out = re.replace_all(s, |c: &Captures| if key_re.is_match(&c[2]) { format!("{}{}", &c[1], self.ph(&c[3])) } else { c[0].to_string() }).into_owned();
+            return self.text(&out);
+        }
+        self.text(s)
+    }
+
+    /// Redact every field of an exchange in place. Response first: that is where most secrets are first named.
+    pub fn exchange(&mut self, e: &mut Exchange) {
+        let mime = e.mime.clone();
+        e.res_body = e.res_body.take().map(|b| self.body(&mime, &b));
+        e.res_headers = self.headers(&e.res_headers);
+        let ct = e.req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
+        e.req_headers = self.headers(&e.req_headers);
+        e.req_body = e.req_body.take().map(|b| self.body(&ct, &b));
+        e.url = self.url(&e.url);
+    }
+
+    /// Redact an action in place. A secret field never carries a value, whatever the page sent.
+    pub fn action(&mut self, a: &mut Action) {
+        a.value = if a.secret { None } else { a.value.take().map(|v| self.text(&v)) };
+        a.url = self.url(&a.url);
+    }
+
+    /// The gate before disk. Hunts every known secret across the whole serialized record,
+    /// which also catches a secret learned from a later field of the same record.
+    pub fn seal<T: Serialize>(&mut self, record: &T) -> Redacted {
+        Redacted(self.scrub(&serde_json::to_string(record).expect("record serializes")))
+    }
+
+    /// Layer 3: rewrite a whole session with every secret learned during it. Run before a session is
+    /// finalised or exported. Closes the case where a secret was written before it was first labelled.
+    pub fn finalize(&self, session_text: &str) -> String {
+        self.scrub(session_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tf_model::*;
+
+    /// High-entropy secret: caught by name, by echo, and on its own.
+    const S: &str = "S3cr3t-Value_0123456789abcdef";
+    /// Low-entropy secret: caught only when labelled (or later, by `finalize`).
+    const LOW: &str = "correct horse battery staple";
+
+    fn clean(out: &str) {
+        for v in [S.to_string(), pct(S), b64(S)] {
+            assert!(!out.contains(&v), "leaked: {out}");
+        }
+    }
+    fn learned() -> Redactor {
+        let mut r = Redactor::new();
+        r.body("", &json!({"token": S}).to_string());
+        r
+    }
+
+    // ── Layer 1: labelled and pattern rules ──
+    #[test] fn bearer_header() { let mut r = Redactor::new(); let o = r.header("Authorization", &format!("Bearer {S}")); clean(&o); assert!(o.starts_with("Bearer {{secret:")); }
+    #[test] fn basic_header() { let mut r = Redactor::new(); clean(&r.header("authorization", &format!("Basic {}", b64(&format!("user:{S}"))))); }
+    #[test] fn cookie_multi() { let mut r = Redactor::new(); let o = r.header("Cookie", &format!("theme=dark; sid={S}; x=1")); clean(&o); assert!(o.contains("sid={{secret:")); }
+    #[test] fn set_cookie_multi_line() { let mut r = Redactor::new(); let o = r.header("Set-Cookie", &format!("a=1; Path=/\nsid={S}; HttpOnly; Path=/")); clean(&o); assert!(o.contains("HttpOnly")); }
+    #[test] fn custom_key_header() { let mut r = Redactor::new(); clean(&r.header("X-Api-Key", S)); clean(&r.header("x-csrf-token", S)); clean(&r.header("X-Auth-Token", S)); }
+    #[test] fn query_params_any_case() { let mut r = Redactor::new(); clean(&r.url(&format!("https://a.test/x?id=4&Access_Token={S}&q=1"))); clean(&r.url(&format!("https://a.test/x?apiKey={}", pct(S)))); }
+    #[test] fn query_param_special_chars() { let mut r = Redactor::new(); let s = "p@ss w0rd!#long"; let o = r.url(&format!("https://a.test/?password={}&z=1", pct(s))); assert!(!o.contains(&pct(s)) && o.contains("z=1"), "{o}"); }
+    #[test] fn json_nested_arrays_case() {
+        let mut r = Redactor::new();
+        let o = r.body("application/json", &json!({"data": [{"user": {"Password": LOW, "name": "x"}}, {"clientSecret": S}], "refresh_token": S}).to_string());
+        clean(&o);
+        assert!(!o.contains(LOW) && o.contains("\"name\":\"x\""), "{o}");
+    }
+    #[test] fn json_sensitive_object_subtree() { let mut r = Redactor::new(); clean(&r.body("", &json!({"credentials": {"a": S, "b": [S]}}).to_string())); }
+    #[test] fn numeric_secret_in_place() { let mut r = Redactor::new(); let o = r.body("", r#"{"pin":4921,"otp":"118833","n":4921}"#); assert!(!o.contains("\"pin\":4921") && !o.contains("118833"), "{o}"); }
+    #[test] fn jwt_unlabelled() { let mut r = Redactor::new(); let j = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlMTIz"; let o = r.body("", &json!({"data": j, "msg": format!("tok {j} ok")}).to_string()); assert!(!o.contains(j), "{o}"); }
+    #[test] fn vendor_tokens_unlabelled() { let mut r = Redactor::new(); for t in ["ghp_0123456789abcdefghijABCDEFGHIJ", "sk_live_abcdefgh12345678", "AKIAIOSFODNN7EXAMPLE", "xoxb-1234567890-abcdef"] { let o = r.text(&format!("value is {t}.")); assert!(!o.contains(t), "{o}"); } }
+    #[test] fn form_body() { let mut r = Redactor::new(); let o = r.body("application/x-www-form-urlencoded", &format!("user=bob&password={}&remember=1", pct(LOW))); assert!(!o.contains(&pct(LOW)) && o.contains("user=bob") && o.contains("remember=1"), "{o}"); }
+    #[test] fn multipart_body() { let mut r = Redactor::new(); let o = r.body("multipart/form-data; boundary=x", &format!("--x\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{LOW}\r\n--x\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\nbob\r\n--x--")); assert!(!o.contains(LOW) && o.contains("bob"), "{o}"); }
+    #[test] fn json_inside_json_string() { let mut r = Redactor::new(); let o = r.body("", &json!({"payload": json!({"token": LOW}).to_string()}).to_string()); assert!(!o.contains(LOW), "{o}"); }
+    #[test] fn url_userinfo() { let mut r = Redactor::new(); let o = r.url("https://bob:hunter2@a.test/x"); assert!(!o.contains("hunter2"), "{o}"); }
+    #[test] fn bearer_in_plain_text() { let mut r = Redactor::new(); clean(&r.text(&format!("curl -H 'Authorization: Bearer {S}' https://a.test"))); }
+    #[test] fn referer_header_with_token() { let mut r = Redactor::new(); clean(&r.header("Referer", &format!("https://a.test/cb?code=1&access_token={S}"))); }
+
+    // ── Value tracking: once seen under a sensitive name, removed everywhere, in any encoding ──
+    fn learned_low() -> Redactor { let mut r = Redactor::new(); r.body("", &json!({"password": LOW}).to_string()); r }
+    #[test] fn echo_in_innocuous_field() { let mut r = learned_low(); let o = r.body("", &json!({"note": format!("you typed {LOW} ok")}).to_string()); assert!(!o.contains(LOW), "{o}"); }
+    #[test] fn echo_in_url_path() { let mut r = learned(); clean(&r.url(&format!("https://a.test/session/{S}/detail"))); }
+    #[test] fn echo_url_encoded() { let mut r = learned_low(); let o = r.text(&format!("x={}", pct(LOW))); assert!(!o.contains(&pct(LOW)), "{o}"); }
+    #[test] fn echo_base64() { let mut r = learned_low(); let o = r.body("", &json!({"debug": b64(LOW)}).to_string()); assert!(!o.contains(&b64(LOW)), "{o}"); }
+    #[test] fn echo_in_non_json_body() { let mut r = learned_low(); let o = r.body("text/html", &format!("<input value=\"{LOW}\">")); assert!(!o.contains(LOW), "{o}"); }
+    #[test] fn secret_with_json_special_chars() {
+        let s = r#"qu"ote\back/slash secret"#;
+        let mut r = Redactor::new();
+        r.body("", &json!({"password": s}).to_string());
+        let sealed = r.seal(&json!({"note": format!("x {s} y")}));
+        let escaped = serde_json::to_string(s).unwrap();
+        assert!(!sealed.as_str().contains(&escaped[1..escaped.len() - 1]), "{}", sealed.as_str());
+        assert!(serde_json::from_str::<Value>(sealed.as_str()).is_ok());
+    }
+    #[test] fn seal_catches_secret_learned_later_in_same_record() {
+        let mut r = Redactor::new();
+        let note = r.text(&format!("hello {LOW}"));                      // not yet known: passes through
+        let body = r.body("", &json!({"password": LOW}).to_string());    // now learned
+        assert!(note.contains(LOW));
+        assert!(!r.seal(&json!({"note": note, "body": body})).as_str().contains(LOW));
+    }
+    #[test] fn placeholders_are_stable() { let mut r = Redactor::new(); let a = r.header("x-api-key", S); let b = r.body("", &json!({"token": S}).to_string()); assert!(b.contains(&a)); }
+    #[test] fn sealed_output_is_valid_json() { let mut r = learned(); let s = r.seal(&json!({"a": S, "b": [S, {"c": S}]})); assert!(serde_json::from_str::<Value>(s.as_str()).is_ok()); clean(s.as_str()); }
+
+    // ── Layer 2: unknown values, no label, no known shape (A27) ──
+    #[test] fn opaque_in_innocuous_json_field() { let mut r = Redactor::new(); clean(&r.body("", &json!({"data": S}).to_string())); }
+    #[test] fn opaque_in_url_path_and_query() { let mut r = Redactor::new(); clean(&r.url(&format!("https://a.test/v1/{S}/items?ref={S}"))); }
+    #[test] fn opaque_in_unknown_header() { let mut r = Redactor::new(); clean(&r.header("X-Request-Context", S)); }
+    #[test] fn opaque_in_plain_text() { let mut r = Redactor::new(); clean(&r.body("text/plain", &format!("ok {S} done"))); }
+    #[test] fn opaque_first_sighting_is_never_written() {
+        let mut r = Redactor::new();
+        let note = r.text(S);
+        let first = r.seal(&json!({"note": note}));
+        clean(first.as_str());
+    }
+    #[test] fn opaque_hex_and_uuid() {
+        let mut r = Redactor::new();
+        for t in ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60"] { let o = r.text(&format!("id {t} end")); assert!(!o.contains(t), "{o}"); }
+    }
+    #[test] fn opaque_value_keeps_one_placeholder_everywhere() {
+        let mut r = Redactor::new();
+        let a = r.url(&format!("https://a.test/orders/{S}"));
+        let b = r.body("", &json!({"order": S}).to_string());
+        let ph = &a[a.rfind("{{").unwrap()..];
+        assert!(b.contains(ph), "{a} / {b}"); // replay stays consistent: same id in the URL and in the body
+    }
+
+    // ── Ordinary data must survive ──
+    #[test] fn non_secrets_survive() {
+        let mut r = Redactor::new();
+        let src = r#"{"author":"Jane","created":"2026-11-14T14:33:59.811Z","id":42,"items":[1,2],"name":"Widget","note":"The quick brown fox jumps over the lazy dog","ts":1794666839811,"url":"https://cdn.example.com/static/js/main/chunk/vendors/app.js"}"#;
+        assert_eq!(r.body("", src), src);
+        assert_eq!(r.secrets_seen(), 0);
+    }
+    #[test] fn ordinary_headers_survive() {
+        let mut r = Redactor::new();
+        for (k, v) in [("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"),
+                       ("accept", "application/json, text/plain, */*"), ("content-type", "application/json; charset=utf-8"),
+                       ("referer", "http://localhost:4417/page2.html"), ("date", "Sat, 14 Nov 2026 14:33:59 GMT")] {
+            assert_eq!(r.header(k, v), v);
+        }
+    }
+    #[test] fn api_paths_survive() { let mut r = Redactor::new(); let u = "http://localhost:4417/api/v2/users/1234/orders/5678/line-items?cause=add&page=2"; assert_eq!(r.url(u), u); }
+
+    // ── Layer 3: final scrub (A25) ──
+    #[test] fn finalize_removes_secret_written_before_it_was_labelled() {
+        let mut r = Redactor::new();
+        let note = r.text(&format!("hello {LOW}"));
+        let first = r.seal(&json!({"note": note}));
+        assert!(first.as_str().contains(LOW), "precondition: low-entropy, unlabelled, so it was written");
+        let body = r.body("", &json!({"password": LOW}).to_string());
+        let second = r.seal(&json!({"body": body}));
+        let session = format!("{}\n{}\n", first.as_str(), second.as_str());
+        let done = r.finalize(&session);
+        assert!(!done.contains(LOW), "{done}");
+        assert!(done.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+    }
+
+    // ── Typed records ──
+    #[test] fn exchange_is_redacted_in_every_field() {
+        let mut r = Redactor::new();
+        let mut e = Exchange {
+            request_id: "1".into(), resource_type: "Fetch".into(), method: "POST".into(), url: format!("http://a.test/api/login?api_key={S}"),
+            req_headers: Headers::from([("Content-Type".into(), "application/json".into()), ("Cookie".into(), format!("sid={S}"))]),
+            req_body: Some(json!({"username": "demo", "password": LOW}).to_string()), status: Some(200),
+            res_headers: Headers::from([("Set-Cookie".into(), format!("sid={S}; HttpOnly")), ("X-CSRF-Token".into(), S.into())]),
+            mime: "application/json".into(), res_body: Some(json!({"token": S, "user": {"name": "demo"}}).to_string()),
+            body: BodyState::Captured, completion: Completion::Finished, attribution: Attribution::Unanalyzed,
+        };
+        r.exchange(&mut e);
+        let sealed = r.seal(&Record { seq: 1, wall_ms: 1.0, event: Event::Exchange(e) });
+        clean(sealed.as_str());
+        assert!(!sealed.as_str().contains(LOW), "{}", sealed.as_str());
+        let back: Record = serde_json::from_str(sealed.as_str()).expect("redacted record still parses as a Record");
+        let Event::Exchange(e) = back.event else { panic!("not an exchange") };
+        assert!(e.req_body.unwrap().contains("\"username\":\"demo\""), "non-secret data must survive");
+        assert_eq!(e.res_headers["set-cookie"], "sid={{secret:1}}; HttpOnly", "one placeholder per distinct secret");
+    }
+    #[test] fn secret_action_never_carries_a_value() {
+        let mut r = Redactor::new();
+        // Hostile or buggy page: marks the field secret but sends the value anyway.
+        let mut a = Action { action: ActionKind::Fill, locators: vec![], value: Some(LOW.into()), secret: true, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true };
+        r.action(&mut a);
+        assert_eq!(a.value, None);
+    }
+
+    // ── KNOWN GAPS. These assert that the leak HAPPENS, so the limits are proven rather than assumed. ──
+    #[test] fn gap_low_entropy_secret_never_labelled() { let mut r = Redactor::new(); let o = r.body("", &json!({"comment": LOW}).to_string()); assert!(o.contains(LOW)); }
+    #[test] fn gap_low_entropy_first_sighting_is_on_disk_until_finalize() {
+        let mut r = Redactor::new();
+        let first = r.seal(&json!({"note": LOW}));
+        r.body("", &json!({"password": LOW}).to_string());
+        assert!(first.as_str().contains(LOW)); // closed by finalize(); stays open if the recorder dies first
+    }
+    // Hex of ASCII text uses few distinct characters, so it falls under the entropy threshold.
+    #[test] fn gap_hex_encoded_copy_of_known_secret() { let mut r = learned(); let hex: String = S.bytes().map(|b| format!("{b:02x}")).collect(); assert!(r.text(&hex).contains(&hex)); }
+    #[test] fn gap_short_secret_echoed_elsewhere() { let mut r = Redactor::new(); r.body("", r#"{"pin":"4921"}"#); assert!(r.text("your pin 4921").contains("4921")); }
+    #[test] fn gap_unlabelled_token_shorter_than_20() { let mut r = Redactor::new(); assert!(r.text("code Xk9mQ2vL7pR4 end").contains("Xk9mQ2vL7pR4")); }
+}

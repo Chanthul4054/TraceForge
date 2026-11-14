@@ -1,0 +1,80 @@
+{
+  "checks": [
+    {
+      "check": "A. every API request the server received was captured",
+      "detail": "server received 350; captured 362 (the surplus are requests cancelled by navigation before reaching the server)",
+      "pass": true
+    },
+    {
+      "check": "A. response body retrieved or deliberately skipped for >= 98% of completed API responses",
+      "detail": "100.00% of 195 responses; states {\"skipped_binary\": 3, \"ok\": 192}; 164 cancelled before any response; 3 redirect hops",
+      "pass": true
+    },
+    {
+      "check": "B. time-window attribution >= 90% on labelled requests",
+      "detail": "45/46 correct; classes {\"action\":46,\"background\":7}",
+      "pass": true
+    },
+    {
+      "check": "C. test and fixtures generated from the redacted on-disk session",
+      "detail": "{\"fixtures\":7,\"response_waits\":7,\"steps\":8,\"text_assertions\":5}; recording took 2677 ms",
+      "pass": true
+    },
+    {
+      "check": "C. generated test and fixtures contain 0 seeded secrets",
+      "detail": "hits: []",
+      "pass": true
+    },
+    {
+      "check": "C. offline replay, 10 runs in parallel: all pass",
+      "detail": "{\"failed\":0,\"first_error\":null,\"flaky\":0,\"passed\":10,\"runs\":10,\"stderr\":\"\",\"test_ms_median\":2347.0,\"test_ms_p95\":2476.0,\"wall_ms\":8572}",
+      "pass": true
+    },
+    {
+      "check": "C. offline replay, 10 runs serial: all pass",
+      "detail": "{\"failed\":0,\"first_error\":null,\"flaky\":0,\"passed\":10,\"runs\":10,\"stderr\":\"\",\"test_ms_median\":1340.0,\"test_ms_p95\":1347.0,\"wall_ms\":20509}",
+      "pass": true
+    },
+    {
+      "check": "C. backend received 0 API calls during 20 replays",
+      "detail": "apiHits = Some(0)",
+      "pass": true
+    },
+    {
+      "check": "C. negative control: without the frozen clock the same test fails",
+      "detail": "{\"failed\":1,\"first_error\":\"Error: \\u001b[2mexpect(\\u001b[22m\\u001b[31mlocator\\u001b[39m\\u001b[2m).\\u001b[22mtoHaveText\\u001b[2m(\\u001b[22m\\u001b[32mexpected\\u001b[39m\\u001b[2m)\\u001b[22m failed\\n\\nLocator:  getByTestId('out')\\nExpected: \\u001b[32m\\\"Signed in as demo · bucket 17946726\\u001b[7m0\\u001b[27m\\\"\\u001b[39m\\nReceived: \\u001b[31m\\\"Signed in as demo · bucket 17946726\\u001b[7m4\\u001b[27m\\\"\\u001b[39m\\nTimeout:  5000ms\\n\\nCall log:\",\"flaky\":0,\"passed\":0,\"runs\":1,\"stderr\":\"\",\"test_ms_median\":5257.0,\"test_ms_p95\":5257.0,\"wall_ms\":7239}",
+      "pass": true
+    },
+    {
+      "check": "fixture generation refuses an unusable recording with a reason",
+      "detail": "Err(\"no API exchange with a captured body: nothing to replay\")",
+      "pass": true
+    }
+  ],
+  "data": {
+    "body_errors": [
+      "http://localhost:4417/api/blob?cause=burstnav&i=5&size=5000 [paused] -> Timeout(\"Fetch.getResponseBody\")",
+      "http://localhost:4417/api/blob?cause=burstnav&i=6&size=20000 [paused] -> Protocol(\"{\\\"code\\\":-32602,\\\"message\\\":\\\"Invalid InterceptionId.\\\"}\")",
+      "http://localhost:4417/api/blob?cause=burstnav&i=7&size=200000 [paused] -> Protocol(\"{\\\"code\\\":-32602,\\\"message\\\":\\\"Invalid InterceptionId.\\\"}\")",
+      "http://localhost:4417/api/blob?cause=burstnav&i=8&size=1000 [paused] -> Protocol(\"{\\\"code\\\":-32602,\\\"message\\\":\\\"Invalid InterceptionId.\\\"}\")",
+      "http://localhost:4417/api/blob?cause=burstnav&i=9&size=5000 [paused] -> Protocol(\"{\\\"code\\\":-32602,\\\"message\\\":\\\"Invalid InterceptionId.\\\"}\")"
+    ],
+    "finalised_without_loadingFinished": {
+      "body_not_read_by_page": 47,
+      "cut_off_by_navigation_no_response": 164,
+      "cut_off_by_navigation_with_response": 5
+    },
+    "misattributed": [
+      {
+        "attributed_to": "load",
+        "caused_by": "slow",
+        "request": "GET /api/slow"
+      }
+    ],
+    "replay_vs_recording": {
+      "recording_ms": 2677,
+      "replay_test_ms_median": 1340.0
+    }
+  },
+  "spike": "spike3"
+}

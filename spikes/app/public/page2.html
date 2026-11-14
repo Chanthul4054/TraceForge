@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><title>TF spike app 2</title>
+<h1>Page 2</h1>
+<p><button data-testid="echo">Echo</button> <a id="back" href="/">Back home</a></p>
+<pre data-testid="out">page 2 ready</pre>
+<iframe id="same" src="/frame.html" width="300" height="80"></iframe>
+<iframe id="cross" width="300" height="80"></iframe>
+<script>document.getElementById('cross').src = 'http://127.0.0.1:' + location.port + '/frame.html';</script>
+<script src="/app.js"></script>

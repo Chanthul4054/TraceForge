@@ -1,0 +1,51 @@
+{
+  "checks": [
+    {
+      "check": "harness is in a kill-on-close job object",
+      "detail": "set before any child is spawned",
+      "pass": true
+    },
+    {
+      "check": "launch + pipe + clean shutdown: system Chrome, headless",
+      "detail": "Chrome/157.0.8103.52; first CDP reply 215 ms; 11 processes; clean exit 101 ms; 0 left; profile deleted in 38 ms",
+      "pass": true
+    },
+    {
+      "check": "launch + pipe + clean shutdown: system Chrome, headed",
+      "detail": "Chrome/157.0.8103.52; first CDP reply 287 ms; 11 processes; clean exit 182 ms; 0 left; profile deleted in 22 ms",
+      "pass": true
+    },
+    {
+      "check": "launch with space and non-ASCII in profile path",
+      "detail": "Chrome/157.0.8103.52; first CDP reply 209 ms; 11 processes; clean exit 122 ms; 0 left; profile deleted in 24 ms",
+      "pass": true
+    },
+    {
+      "check": "launch + pipe + clean shutdown: Playwright Chromium, headless",
+      "detail": "Chrome/153.0.8010.12; first CDP reply 720 ms; 10 processes; clean exit 163 ms; 0 left; profile deleted in 21 ms",
+      "pass": true
+    },
+    {
+      "check": "Network events arrive over the pipe",
+      "detail": "Ok(\"5 requests observed, 6 records written\")",
+      "pass": true
+    },
+    {
+      "check": "Chromium killed mid-recording is detected and leaves a readable session",
+      "detail": "Ok(\"pipe EOF detected in 4 ms; 11 child processes, 0 left; session file intact with 4 records\")",
+      "pass": true
+    },
+    {
+      "check": "Renderer crash is reported, flagged in the session, and recoverable",
+      "detail": "Ok(\"crash event after 108 ms; browser still answers; new tab usable; warning record written\")",
+      "pass": true
+    },
+    {
+      "check": "Recorder killed with TerminateProcess: no orphan Chromium, session readable",
+      "detail": "Ok(\"11 browser processes before kill, 0 after; 7 records readable, 0 torn line(s)\")",
+      "pass": true
+    }
+  ],
+  "data": {},
+  "spike": "spike1"
+}

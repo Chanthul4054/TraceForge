@@ -1,0 +1,524 @@
+# TraceForge — Research, Product Spec, Architecture, Roadmap
+
+Status: **revision 2, approved 2026-11-15.** Spike evidence is preserved in [SPIKES.md](SPIKES.md). Parts changed by the spikes or by the approval are marked *(rev 2)*.
+
+Scope *(rev 2)*: the verified hermetic test is the only MVP priority. API documentation is cut. The MVP targets Windows 11 with Google Chrome; macOS, Linux and Edge are out of scope.
+
+Competitor facts come from my own knowledge plus a short web check on 2026-11-14 (mostly vendor docs and third-party write-ups). Items I could not confirm are marked *(unverified)*.
+
+---
+
+## 1. Verdict in one page
+
+**The pitch as written is four products.** Each one already has a free or well-funded incumbent:
+
+| Promised output | Who already does it | Why "we also do it" loses |
+|---|---|---|
+| Playwright tests from recording | Playwright `codegen` (free, first-party), Chrome DevTools Recorder, Playwright's planner/generator/healer agents | Recording clicks is a commodity. First-party codegen has the best locators. |
+| API docs from traffic | mitmproxy2swagger, mitm2openapi (Rust), Postman/Akita, HAR-to-OpenAPI converters | One session gives one sample per endpoint. That is a guess, not documentation. |
+| Reusable mocks | Playwright `routeFromHAR`, Mockoon, WireMock, MSW, Requestly | HAR replay is one line of Playwright. |
+| Reproducible workflows | Playwright trace, Replay.io, Meticulous | Vague. Needs a definition before it can be built. |
+
+**What nobody does well, locally and open source:** treat the UI actions and the network traffic as *one* recording and produce outputs that agree with each other. Today a developer runs `codegen` for the clicks, records a HAR for the network, hand-edits the HAR because dynamic values break matching and it contains secrets, and then debugs the flaky result. That glue work is the product.
+
+**The differentiated MVP — "verified hermetic tests":**
+
+> Record a flow once. TraceForge gives you a Playwright test plus the network fixtures it needs, with secrets removed, dynamic values normalised, and each API call attached to the click that caused it. **It does not hand you the test until it has replayed it green, offline, several times.**
+
+Three things make this different from a clone:
+
+1. **Action ↔ request causality.** Every request is attributed to the user action that triggered it. That powers meaningful waits and assertions (`click Save → expect POST /orders 201`), instead of `waitForTimeout`.
+2. **Normalised, redacted fixtures.** Path IDs, timestamps, nonces and tokens are templated at capture time. This is exactly where `routeFromHAR` breaks: it matches POST bodies strictly and stores secrets verbatim.
+3. **Verification before delivery.** The generator's output is run. A test that does not pass 5/5 against its own fixtures is reported as failing with the reason, not delivered as if it worked.
+
+*(rev 2)* API documentation is cut. A standalone mock server is post-MVP.
+
+---
+
+## 2. Competitor analysis
+
+### 2.1 Browser recorders → tests
+
+| Tool | Strength | Weakness TraceForge can use |
+|---|---|---|
+| **Playwright codegen** | Best locator generation, free, maintained by the framework owner | Ignores network entirely. No fixtures, no API assertions, no waits tied to requests. Output is a raw transcript. |
+| **Chrome DevTools Recorder** | Built into Chrome, exportable JSON | Playwright export is via third-party extensions. No network pairing. |
+| **Playwright agents** (planner / generator / healer, shipped around v1.56) | Explores the app and writes tests with an LLM | Needs an LLM and a coding-agent host. Non-deterministic, needs review, sends page content to a model provider. Not local-first. |
+| **Cypress Studio, Selenium IDE, Katalon Recorder** | Mature, familiar | Locked to their own runner. Brittle selectors. No network layer. |
+| **Mabl, testRigor, QA Wolf, Octomind, Momentic** | Managed, self-healing | Closed, cloud, per-seat pricing. Tests live on the vendor's platform. |
+
+### 2.2 Session record and replay
+
+| Tool | Strength | Weakness |
+|---|---|---|
+| **Meticulous** | Closest idea: records sessions with network, replays with backend stubbed, visual diff per PR | Closed SaaS. Recorder is a snippet inside your app and misses requests when app code caches `fetch` early (their own docs say so). Output is a visual diff on their platform, not a test you own. |
+| **Replay.io** | Deterministic time-travel debugging | A debugger, not a test or mock generator. Custom browser runtime. |
+| **Playwright trace viewer** | Excellent post-mortem of a test run | Read-only. Does not produce tests, mocks or docs. |
+
+### 2.3 Traffic → API tests, mocks, docs
+
+| Tool | Strength | Weakness |
+|---|---|---|
+| **Keploy** (Apache-2.0, eBPF) | Records backend traffic into API tests and dependency mocks | Server side only. No browser, no UI actions. Linux-centric capture. |
+| **mitmproxy2swagger / mitm2openapi** | HAR or mitmproxy flow → OpenAPI | Manual two-step curation. No link to UI flows. Proxy capture needs a trusted CA. |
+| **Postman (Interceptor, Akita), Insomnia, Bruno** | API client ecosystems | Capture is a side feature. Cloud accounts in Postman. No UI-test output. |
+| **`routeFromHAR`** | One line, built in | Strict body matching, static responses, secrets stored verbatim, service-worker requests bypass it. Teams build their own normalisation layer on top. |
+| **Mockoon, WireMock, MSW, Prism** | Good mock servers | You write or import the mocks. They do not observe a browser. |
+| **HTTP Toolkit, Proxyman, Charles** | Inspect and rewrite traffic | Debugging tools. No generated artefacts. Proxy needs a CA certificate. |
+
+### 2.4 The gaps, ranked by how much they hurt
+
+1. **Nothing joins UI actions to network calls.** Recorders ignore the network. Traffic tools ignore the UI.
+2. **Recorded network fixtures rot immediately.** Dynamic IDs, timestamps and CSRF tokens break matching. Everyone hand-rolls normalisation.
+3. **Recordings leak secrets.** HAR files contain cookies and bearer tokens and get committed to git.
+4. **Generated tests are never checked.** Tools emit code and leave. The user finds out it is flaky in CI.
+5. **Local-first options are thin.** The good correlation products (Meticulous, Mabl) are closed cloud services.
+6. **Proxy-based capture is a privacy and setup tax.** Installing a root CA is a non-starter in many companies.
+
+---
+
+## 3. Assumptions I am challenging
+
+| Assumption in the brief | Problem | Decision |
+|---|---|---|
+| Four outputs in a seven-day MVP | Four shallow features, none better than the free incumbent | One primary output (verified hermetic test). Fixtures ship because the test needs them. API documentation is cut *(rev 2)*. |
+| "API documentation" from recordings | A sample of one cannot tell optional from required, or an enum from a string | Call it an **observed contract**. Aggregate across sessions per project. Mark confidence per field. Never present it as authoritative. |
+| "Reusable mocks" is a feature | HAR replay exists | The value is the normalisation and redaction, not the replay. Export fixtures in a documented format. A standalone mock server is post-MVP. |
+| "Reproducible browser workflows" | Undefined | Define it as the **session bundle**: a portable, redacted, versioned file that replays in TraceForge. Its real use is bug reports: QA attaches a bundle, a developer replays it offline. |
+| Recording the user's everyday browser | Captures personal cookies and tabs | MVP launches a **dedicated, empty Chromium profile**. An extension for the user's own browser is later work. |
+| Rust backend end to end | The in-page recorder must be JavaScript. The verifier must run Playwright (Node) | Accept it. Rust owns capture, storage, analysis, generation. A small TS recorder script and a Node subprocess are unavoidable. |
+| Works on any site | Canvas apps, cross-origin iframes, OAuth popups, WebSockets, service workers all fight recording | MVP supports single-tab, same-origin-frame, fetch/XHR apps. Everything else is detected and reported, never silently wrong. |
+| No AI needed / AI is the product | Both extremes are wrong | Core is deterministic and offline. An optional LLM step (naming steps, suggesting assertions) is a clean later add-on because the core already produces structured data. |
+
+**Target user for the MVP:** a frontend or full-stack developer on a small team with a web app, little or no E2E coverage, and no wish to maintain a staging backend for tests. Not QA departments, not enterprises.
+
+---
+
+## 4. Product specification (MVP)
+
+### 4.1 User journey
+
+1. `traceforge record https://localhost:3000` — launches an isolated Chromium window and opens the TraceForge UI in the default browser.
+2. The user performs the flow. The UI shows a live timeline: actions, each with the requests it caused.
+3. Stop. TraceForge analyses the session: attribution, noise filtering, templating, redaction report.
+4. The user reviews: deletes noise steps, picks a different locator from the candidates, adds assertions by clicking a response field or a visible text.
+5. `Generate`. TraceForge writes `flow.spec.ts` + `flow.fixtures.json` + a tiny `traceforge-routes.ts` helper, then runs it 5 times against the fixtures.
+6. The user gets the files plus a verification report. Failures point to the step and the unmatched request.
+
+Everything in steps 1–6 also works from the CLI with no UI (`record`, `analyze`, `generate`, `verify`, `export`).
+
+### 4.2 In scope
+
+- Capture: clicks, text input, select, check/uncheck, key presses (Enter, Escape, Tab), navigations, file-free forms.
+- Network: fetch/XHR with headers, bodies (text and JSON), timing, initiator. Static assets recorded as metadata only.
+- Redaction at ingest with a built-in rule set and a visible report.
+- Action ↔ request attribution with a confidence score.
+- URL templating (`/users/123` → `/users/{id}`), volatile-field detection in bodies.
+- Playwright test generation (TypeScript, `@playwright/test`).
+- Fixture generation and the route helper.
+- Verification loop.
+- Session bundle export/import.
+- Platform: Windows 11 with Google Chrome.
+
+### 4.3 Explicitly out of scope for seven days
+
+API documentation (OpenAPI), macOS and Linux, Microsoft Edge, Firefox/WebKit capture, browser extension, WebSocket/SSE replay (captured and shown, not replayed), cross-origin iframes, multi-tab and popups, file upload/download, drag and drop, canvas, service-worker-served requests, GraphQL-aware matching, standalone mock server, cloud sync, accounts, LLM features, visual diffing.
+
+Each unsupported thing must be **detected and flagged on the timeline**. Silently producing a wrong test is the worst failure this product can have.
+
+---
+
+## 5. Architecture
+
+### 5.1 Major decisions
+
+| # | Decision | Chosen | Rejected and why |
+|---|---|---|---|
+| D1 | Capture mechanism | **Chrome DevTools Protocol** from a Rust process that launches Chromium with a fresh profile | *MITM proxy*: needs a root CA, sees no DOM events. *Extension (MV3)*: store review, `chrome.debugger` banner, harder to test; add later as a second capture source. *In-app snippet (Meticulous style)*: misses early requests, requires changing the app. |
+| D2 | DOM event capture | Recorder script injected with `Page.addScriptToEvaluateOnNewDocument`, reporting through `Runtime.addBinding` | Page-to-daemon HTTP/WebSocket: blocked by the app's CSP and visible to the app. |
+| D3 | CDP transport *(rev 2)* | `--remote-debugging-pipe` with inherited handles. Validated on Windows. No TCP port and no fallback | Any debugging port: another local process could drive the browser. |
+| D4 | Product shape | **One binary**: CLI + local HTTP server with the React UI embedded | Tauri desktop app: adds packaging, signing and webview quirks to a 7-day plan. A Tauri shell can wrap the same server later with no core change. |
+| D5 | Storage | **SQLite** (WAL) for the event log and projections + **content-addressed blob files** (BLAKE3, zstd) for bodies | Bodies inside SQLite: large rows, slow vacuum. Flat JSON files: no queries. A server database: not local-first. |
+| D6 | Source of truth | **Append-only event log.** Actions, exchanges and endpoints are projections, rebuilt by a versioned analyser | Storing only derived data: every analyser improvement would need re-recording. |
+| D7 | Redaction timing | **Before the first disk write**, in the capture pipeline | Redact on export: secrets sit on disk, and one forgotten code path leaks them. |
+| D8 | Fixture replay | Generated `page.route` handlers driven by our fixture file | `routeFromHAR`: strict body matching, no templating, no sequencing. HAR export still offered for interop. |
+| D9 | Locators | Own candidate generator in the recorder (role+name, test id, label, placeholder, text, CSS last), then **validated by the verifier** | Vendoring Playwright's internal injected script: best quality but an unstable internal API. Revisit if our locator quality misses the target. |
+| D10 | UI ↔ daemon types | Rust types are the source; TypeScript generated with `ts-rs` | Hand-written duplicate types: drift. OpenAPI for an internal API: more ceremony than needed. |
+| D11 | Verifier | Spawn `npx playwright test --reporter=json` in a temp project | Driving replay ourselves over CDP: we would be rewriting Playwright. The output is a Playwright test, so Playwright must judge it. |
+| D12 | Licence | Apache-2.0 core, documented bundle format | Copyleft: hurts adoption inside companies. |
+| D13 | Body capture *(rev 2)* | **Fetch-domain interception** of XHR/fetch at the response stage. The body is copied while the response is paused; the page receives it only afterwards | `Network.getResponseBody` after `loadingFinished`: measured at 66% of bodies, and it loses the login-then-redirect case (SPIKES.md, spike 3). |
+| D14 | Exchange finalisation *(rev 2)* | An exchange is closed by `loadingFinished`, by 400 ms of silence after a response, by a main-frame navigation, or by session stop. Each records *how* it was closed | Waiting for `loadingFinished` only: Chrome never sends it for unread bodies or abandoned documents. |
+| D15 | Body copying *(rev 2)* | Concurrent tasks, **2 s timeout per body**, cancelled on navigation and on stop. The paused request is **always** continued, whether the copy succeeded or not. Streaming responses (`text/event-stream`, downloads) are continued at once and never copied | Serial copying in the event loop: one stalled body blocked the spike recorder for 20 s. |
+| D16 | Process and profile hygiene *(rev 2)* | The recorder joins a kill-on-close job object before spawning anything. Each browser profile holds an exclusively locked file for the life of the recorder. At startup every profile whose lock is free is deleted | Assigning the browser to a job after spawn (race). Deleting profiles only on clean stop (leaves cookies on disk after a crash). |
+| D17 | Redaction layers *(rev 2)* | (1) Labelled and pattern rules before the first write. (2) **Unknown high-entropy values are redacted by default**, labelled or not. (3) **Final scrub**: before a session is finalised or exported, the whole session is rewritten with every secret learned during it. Sessions that ended without the final scrub are quarantined: not exportable and not usable for generation until re-sanitized | Rules only: leaves unlabelled tokens and first sightings on disk (SPIKES.md gaps G1, G2). |
+| D18 | Attribution result *(rev 2)* | Every request carries one explicit outcome: `action` (id, confidence, basis), `ambiguous` (candidate actions with scores), `background`, `page_load` or `unattributed`. Only `action` at or above the confidence threshold may produce a wait or an assertion. Two plausible actions means `ambiguous`, never a guess | A single action id plus a score: a wrong guess looks the same as a right one. |
+
+### 5.2 System overview
+
+```
+┌─────────────────────────── traceforge (single Rust binary) ───────────────────────────┐
+│                                                                                       │
+│  tf-cli ──► tf-server (axum: REST + WebSocket, serves embedded React UI)              │
+│                 │                                                                     │
+│                 ▼                                                                     │
+│  tf-capture ──► tf-redact ──► tf-store  ◄── tf-analyze ◄── tf-codegen ◄── tf-verify   │
+│   (CDP)          (rules)      (SQLite +      (attribution,   (playwright,   (spawns   │
+│     │                          blobs)         templating,     fixtures)     Playwright)│
+│     │                                         keys)                             │     │
+└─────┼───────────────────────────────────────────────────────────────────────────┼─────┘
+      │ CDP (pipe)                                                                │ subprocess
+      ▼                                                                           ▼
+  Chromium (fresh profile)                                              node + @playwright/test
+   └─ recorder.js (injected, TS)                                         (user's machine)
+```
+
+Everything shares `tf-model`. Dependencies point one way: `model ← redact ← capture`, `model ← store`, `model ← analyze ← codegen ← verify`, and `server`/`cli` on top. `analyze` and `codegen` do **no I/O**: they take model values and return model values or strings. That is what makes them testable with golden files and reusable in a future cloud service or WASM build.
+
+### 5.3 Rust workspace
+
+| Crate | Responsibility | Key types / notes |
+|---|---|---|
+| `tf-model` | All data types, schema version, serde | `Session`, `Event`, `Action`, `Exchange`, `Endpoint`, `Locator`, `Fixture`. No logic beyond validation. |
+| `tf-redact` | Rule engine: header, cookie, query, JSON-key and pattern rules | `Redactor::apply(&mut RawExchange) -> RedactionReport`. Pure. Replaces values with stable placeholders (`{{secret:authorization#1}}`) so equal secrets stay equal. |
+| `tf-capture` | Browser launch, CDP session, event normalisation, body fetching, backpressure | `trait CaptureSource { fn events(self) -> impl Stream<Item = RawEvent> }`. CDP is the first implementation; extension and HAR import are later ones. |
+| `tf-store` | SQLite schema and migrations, blob store, bundle export/import | `trait SessionStore`. Local implementation now; a remote one is the commercial sync seam. |
+| `tf-analyze` | Attribution, noise classification, URL templating, volatile-field detection, explicit attribution outcomes | Pure. Versioned: `ANALYZER_VERSION` is stored with projections. |
+| `tf-codegen` | `trait Generator { fn generate(&AnalyzedSession, &Options) -> Vec<OutputFile> }` | Modules: `playwright`, `fixtures`. All string escaping goes through one audited function. |
+| `tf-verify` | Temp project scaffolding, Playwright subprocess, JSON report parsing, mapping failures back to steps | Timeouts and process-tree kill. |
+| `tf-server` | axum REST + WebSocket, auth token, Origin/Host checks, embedded UI assets | Thin. No business logic. |
+| `tf-cli` | `clap` commands, the binary | `record`, `analyze`, `generate`, `verify`, `export`, `import`, `serve`. |
+
+Plus one non-Rust package: `recorder/` (TypeScript, bundled to a single IIFE with esbuild, embedded with `include_str!`).
+
+Main dependencies: `tokio`, `axum`, `rusqlite` (bundled), `serde`/`serde_json`, `blake3`, `zstd`, `clap`, `ts-rs`, `insta` and `proptest` for tests, `chromiumoxide_cdp` for typed CDP messages (transport and session logic are ours, behind `CaptureSource`).
+
+### 5.4 Capture pipeline
+
+```
+CDP events ─► normaliser ─► bounded channel (10k) ─► redactor ─► batch writer (SQLite txn / 50ms)
+                 │                                                    │
+                 └─ body fetch pool (8 concurrent) ─► redactor ─► blob store
+                                                                      │
+                                                     broadcast ─► WebSocket ─► UI
+```
+
+- CDP domains: `Page`, `Runtime`, `Network`, `Fetch` (body capture, D13), `Target` (to see and flag popups, workers and cross-origin frames).
+- Bodies *(rev 2, D13–D15)*: on `Fetch.requestPaused` at the response stage a task is spawned that copies the body with `Fetch.getResponseBody` and then continues the request. The task has a 2 s timeout and is cancelled when its document navigates away or the session stops; in every outcome the request is continued. Skipped without copying: binary content types, bodies whose `Content-Length` exceeds the cap (default 2 MB), and streaming responses. Every exchange records a body state (`captured`, `skipped_binary`, `skipped_streaming`, `too_large`, `unavailable(reason)`, `none`), never an empty body standing in for a missing one.
+- Finalisation *(rev 2, D14)*: an exchange is persisted once, when it is closed, with a completion value: `finished`, `failed`, `unread_by_page`, `cut_off_by_navigation`, `cancelled_before_response`, `open_at_session_end` or `redirect`.
+- Hung browser *(rev 2)*: every CDP call has a timeout. If the browser stops answering for 10 s the session is ended as `browser_unresponsive`, the browser is killed, and everything already written stays valid.
+- Timestamps: CDP monotonic time for ordering, wall clock once per session for display.
+- Backpressure: if the channel fills, body fetching is dropped first (flagged per exchange), events never.
+
+### 5.5 In-page recorder (TypeScript)
+
+- Listens in the capture phase on `document` for `click`, `input`, `change`, `keydown`, `submit`.
+- Coalesces typing into one `fill` per field. Never sends the value of `type=password` inputs or fields matching the redaction key list; sends a placeholder.
+- For each target computes ranked locator candidates and checks each is unique in the document at that moment.
+- Sends `{actionId, type, candidates, frame, url, monotonicTime}` through the binding. No DOM snapshot in the MVP.
+- Detects and flags: shadow DOM (supported if open), cross-origin frames, canvas targets, drag gestures.
+- Must not throw into the page and must not be observable beyond one non-enumerable binding.
+
+### 5.6 Analysis
+
+**Attribution (action → requests).** *(rev 2, D18)* Each fetch/XHR request gets exactly one outcome.
+
+| Outcome | When |
+|---|---|
+| `action` (high confidence) | The request starts within 100 ms of exactly one action. Basis: `sync` |
+| `action` (medium) | It starts while, or within 100 ms after, another request already attributed to exactly one action completes (an awaited chain). Redirect hops and preflights inherit their parent. Basis: `chain` |
+| `action` (low) | Exactly one action lies in the 10 s window and neither rule above applies. Basis: `window`. Below the assertion threshold |
+| `ambiguous` | Two or more actions are plausible: rapid successive clicks, or a delayed request with several actions in the window. All candidates are stored with scores |
+| `background` | Polling: same endpoint at a regular interval, or initiated from a timer with no action nearby |
+| `page_load` | Started during document load with no preceding action in that document |
+| `unattributed` | None of the above |
+
+Only `action` at or above the confidence threshold (0.8) produces a `waitForResponse` or an assertion. Every other outcome still gets a fixture, so replay works, and is shown in the UI as needing review. The user can assign an ambiguous request by hand; that is stored as a user edit, not as analysis.
+
+**Noise classification.** Analytics and telemetry hosts (built-in list plus user list), static assets, polling. Noise is not mocked strictly: the route helper answers it with a recorded or empty response and never fails the test on it.
+
+**URL templating.** A path segment that is a redaction placeholder matches any segment *(rev 2)*. Segment is a parameter if it is numeric, UUID, ULID, long hex, or varies across sibling URLs with the same shape. Works across all sessions in a project, so it improves with more recordings.
+
+**Volatile fields.** Request-body fields that look like timestamps, UUIDs, nonces, or that echo a value from an earlier response (the ID returned by `POST /orders` appearing in the next `GET /orders/{id}`) are marked. Echoed values become **captures**: the fixture binds them, so replay stays consistent.
+
+**Fixture matching key.** `method + host + path_template + sorted non-volatile query + hash(body minus volatile fields)`. Multiple recorded responses for one key replay **in sequence**, the last one repeating. This handles "list, create, list again" which static HAR replay gets wrong.
+
+*(rev 2)* Schema inference is cut together with API documentation.
+
+### 5.7 Generated output
+
+```
+flow-name/
+  flow-name.spec.ts          # readable steps, test.step() per action, API expectations
+  flow-name.fixtures.json    # normalised, redacted exchanges
+  traceforge-routes.ts       # ~100 lines, no dependency, checked into the user's repo
+  .env.example               # names of redacted secrets, if the live mode needs them
+```
+
+- Each action becomes a `test.step`. An action with attributed requests is wrapped as `Promise.all([page.waitForResponse(matcher), action])`. No fixed sleeps, ever.
+- Two run modes from the same test: `TF_MODE=mock` (default, hermetic) and `TF_MODE=live` (real backend, fixtures unused, secrets from env).
+- Clock is frozen with `page.clock` to the recording time in mock mode.
+- A request with no matching fixture **fails the test** with the method, URL and nearest fixture key. It never falls through to the network.
+- Recorded strings reach the generated code only through `JSON.stringify`-equivalent escaping. A page that puts `'); process.exit(); ('` in a button label must produce a harmless string literal.
+
+### 5.8 Data model
+
+```sql
+projects (id TEXT PK, name, origin, created_at, settings JSON);
+
+sessions (id TEXT PK,            -- ULID
+          project_id FK, name, started_at, ended_at,
+          status,                 -- recording | stopped | analyzed | failed | quarantined (ended without final scrub)
+          schema_version INT, analyzer_version INT,
+          browser JSON, redaction_profile JSON, flags JSON);
+
+events   (session_id FK, seq INT, mono_ns INT, kind TEXT, payload JSON,
+          PRIMARY KEY (session_id, seq));          -- append-only, source of truth
+
+-- projections, rebuildable from events
+actions  (id TEXT PK, session_id FK, seq INT, kind, url, frame_path,
+          locators JSON, chosen_locator INT, value_ref, flags JSON,
+          user_edit JSON);                         -- edits kept apart from capture
+
+exchanges(id TEXT PK, session_id FK, seq INT, action_id FK NULL,
+          attribution JSON,                        -- action{id,confidence,basis} | ambiguous{candidates} | background | page_load | unattributed
+          completion, class,                       -- class: api | asset | noise
+          method, url, endpoint_id FK NULL, status INT,
+          req_headers JSON, res_headers JSON,
+          req_body BLOB_HASH NULL, res_body BLOB_HASH NULL,
+          body_state, mime, started_ns, duration_ns, redactions JSON);
+
+endpoints(id TEXT PK, project_id FK, method, host, path_template,
+          samples INT, volatile JSON);
+
+blobs    (hash TEXT PK, size INT, stored_size INT, mime, refcount INT);
+```
+
+Blob files live at `blobs/ab/cdef…` under the data directory (`%APPDATA%/traceforge`, `~/.local/share/traceforge`, `~/Library/Application Support/traceforge`).
+
+**Session bundle (`.tfrec`):** a zip containing `manifest.json` (format version, analyzer version, redaction report), `events.ndjson`, and `blobs/`. Import re-runs redaction with the importer's rules and rebuilds projections. The format is documented and versioned from day one: it is the contract for interop and for any future hosted service.
+
+User edits are stored as overlays (`user_edit`), not by mutating captured data, so re-analysis never destroys the user's work.
+
+### 5.9 Communication protocols
+
+| Link | Protocol | Notes |
+|---|---|---|
+| UI → daemon | REST/JSON over HTTP on `127.0.0.1:<random>` | `POST /sessions`, `POST /sessions/:id/stop`, `GET /sessions/:id/timeline?after=seq`, `PATCH /actions/:id`, `POST /sessions/:id/generate`, `POST /sessions/:id/verify`, `GET /blobs/:hash`, `GET /projects/:id/endpoints`. |
+| daemon → UI | WebSocket `/ws?session=…` | Messages: `event`, `projection_patch`, `analysis_progress`, `verify_progress`, `warning`. Each carries `seq`; the client resumes with `after=seq`, so reconnects lose nothing. |
+| daemon ↔ Chromium | CDP over pipe | Commands with timeouts; a dead browser ends the session cleanly as `stopped`. |
+| recorder → daemon | `Runtime.bindingCalled`, JSON payload, schema-validated | Payload size capped; malformed input dropped and counted. |
+| daemon → verifier | Subprocess, JSON reporter on stdout | Hard timeout, kill the whole process tree. |
+
+Auth for the local API: a random token generated per launch, delivered to the UI in the launch URL fragment and sent as a header. The server rejects requests whose `Host` is not `127.0.0.1`/`localhost` and whose `Origin` is not its own. This blocks DNS rebinding and drive-by requests from websites the user has open.
+
+### 5.10 React front end
+
+Stack: React + TypeScript + Vite, TanStack Query (REST), one small store for the WebSocket stream (Zustand), TanStack Virtual for the timeline, CodeMirror 6 for read-only code. Types imported from the `ts-rs` output.
+
+| Component | Purpose |
+|---|---|
+| `AppShell` | Layout, routing, connection status, global warnings |
+| `ProjectSidebar` / `SessionList` | Projects and their sessions, status badges |
+| `RecordBar` | URL input, start/stop, elapsed time, live counters |
+| `Timeline` | Virtualised list of `ActionRow`s, each expandable to its `ExchangeRow`s; separate lane for background and noise |
+| `ActionRow` / `ActionEditor` | Step name, locator picker (candidates with uniqueness badge), delete, flags |
+| `ExchangeInspector` | Request/response tabs, headers, JSON tree, redaction markers, attribution confidence, re-assign to another action |
+| `AssertionPicker` | Click a JSON field or a status to add an expectation |
+| `RedactionReport` | What was removed, by which rule; add a rule and re-apply |
+| `OutputPanel` | Generated files, copy/save, `VerifyReport` with per-run results and failing step |
+| `SettingsDialog` | Redaction rules, ignored hosts, size caps, browser path |
+
+State rule: the server owns all data. The UI holds only view state (selection, expansion, filters). Edits go to the server and return as `projection_patch`.
+
+---
+
+## 6. Risks
+
+### 6.1 Security and privacy
+
+| Risk | Mitigation |
+|---|---|
+| Secrets written to disk or exported | Redaction before the first write (D7). Password inputs never leave the page. Bundles re-redacted on import. Automated test: seed known secrets, grep the entire data directory and every output for them — must find zero. |
+| Redaction misses an unknown secret format | Default rules are broad (auth headers, all cookies, JWT shape, common key names, high-entropy query values). The report shows what was *kept* for auth-like fields. Documented as best effort, never as a guarantee. |
+| Local API reachable from a malicious web page | Loopback bind, per-launch token, Host and Origin checks, no CORS headers. |
+| CDP endpoint hijack | Pipe transport; fallback is a random loopback port with `--remote-allow-origins` restricted. |
+| Code injection through recorded strings | Single escaping function for all generated code, property-tested and fuzzed; generated files parsed in tests. |
+| Hostile recorder messages (the page controls its own JS context) | Binding payloads are untrusted: schema-validated, size-capped, never used as paths or commands. |
+| Malicious `.tfrec` bundle | Zip-slip check on paths, size and entry-count limits, blobs verified against their hash. |
+| Recording the user's real accounts | Fresh profile per project by default, clearly labelled window, profile deletable in one click. |
+| Unlabelled secret with no recognisable shape *(rev 2)* | High-entropy values are redacted by default (D17). Low-entropy unlabelled secrets (a passphrase in a free-text field) remain a documented limit; user rules are the remedy. |
+| Secret seen before it is first labelled *(rev 2)* | Final scrub before finalisation and export (D17). A crashed session is quarantined. |
+| Browser profile holds real cookies and tokens *(rev 2)* | Deleted at stop; stale profiles deleted at startup using lock files (D16). |
+| A stalled body copy freezes the page or the recorder *(rev 2)* | Concurrent copies, 2 s timeout, always continue (D15). |
+| Telemetry | None in the open-source build. No network calls except to the recorded site and a user-triggered browser download. |
+
+### 6.2 Performance
+
+| Risk | Mitigation |
+|---|---|
+| Heavy pages emit thousands of events per second | Bounded channel, batched SQLite transactions, bodies fetched by a limited pool. |
+| Large bodies exhaust memory | Size cap, skip by content type, compress to disk, never hold more than the pool's worth in memory. |
+| Recorder slows the page | Passive capture-phase listeners, locator work deferred with `requestIdleCallback` but completed before the next action is emitted. Budget: < 2 ms per action. |
+| UI freezes on long sessions | Virtualised timeline, paginated REST, WebSocket patches batched per animation frame. |
+| Analysis is quadratic | Attribution is a single sorted sweep. Templating groups by segment count. Target: 5,000 exchanges analysed in under 2 s. |
+
+### 6.3 Product and technical
+
+| Risk | Likelihood | Response |
+|---|---|---|
+| Attribution accuracy too low on real apps | Medium | Confidence scores, manual re-assignment in the UI, low-confidence links never become assertions. Measured against hand-labelled flows. |
+| Our locators are worse than Playwright codegen | Medium | Verifier catches non-unique or stale locators. Fallback plan: vendor Playwright's generator (D9). |
+| `getResponseBody` fails after navigation | Known CDP behaviour | Recorded as unavailable and flagged. If the rate is high in the spike, switch to `Fetch` domain interception for API-class requests only. |
+| Pipe transport does not work from Rust on Windows | Unknown | Day-1 spike. Fallback already defined. |
+| Playwright ships network-aware codegen | Possible | Our durable assets are normalisation, redaction, the bundle format and verification. Keep output plain Playwright so we complement rather than compete. |
+| Seven days is not enough | Likely for the stretch items | Cut list in §7.3, agreed in advance. |
+
+---
+
+## 7. Implementation roadmap
+
+### 7.1 Spikes: done
+
+The three validation spikes ran on 2026-11-14. Procedures, results and limits are in [SPIKES.md](SPIKES.md). Spike code stays in `spikes/` as evidence and as the test app; it is not part of the product.
+
+### 7.1a Day 1 increments *(rev 2)*
+
+Each increment is built and tested on its own. An increment is not done until its evidence is recorded in §10.
+
+| # | Increment | Evidence |
+|---|---|---|
+| 1 | `tf-model`: event model, explicit attribution outcomes | Round-trip tests; ambiguous and low-confidence results are not assertable |
+| 2 | `tf-redact`: spike rules, high-entropy rule, final scrub, typed write gate | Adversarial unit tests, including tests that demonstrate the remaining gaps |
+| 3 | `tf-capture` browser: pipe launch, job object, locked profiles, stale-profile cleanup | Launch and clean-close test; crash-recovery test with a killed recorder process |
+| 4 | `tf-capture` CDP client: async, per-call timeout, cancellation | Hung-browser test using a suspended Chrome process |
+| 5 | `tf-capture` network: finalisation, concurrent body copy with timeout, streaming exclusion | Stalled-body test; streaming test; completeness against the server request counter |
+| 6 | `traceforge record`: redact, write, finalise | Seeded-secret scan; kill test; both performance budgets on the spike baseline |
+
+### 7.2 Seven days
+
+| Day | Deliverable | Exit test |
+|---|---|---|
+| 1 | *(rev 2)* The six increments in §7.1a: `tf-model`, `tf-redact`, `tf-capture`, CLI `record` | Every API request the test server received is recorded; A9, A13, A21–A24 measured |
+| 2 | `recorder/` script with locator candidates; `tf-store` (SQLite, blobs, migrations, quarantine of unfinalised sessions) | Killing the recorder mid-recording leaves a readable, quarantined session; A25 |
+| 3 | `tf-analyze`: attribution with explicit ambiguity, noise classes, URL templating, volatile fields, captures, fixture keys | A7 on hand-labelled flows; A26 rapid-click tests: zero wrong confident attributions; property tests green |
+| 4 | `tf-codegen` (Playwright + fixtures + route helper), `tf-verify`, CLI `generate`/`verify` | 5 reference flows each pass 5/5 in mock mode from the CLI, no hand edits |
+| 5 | `tf-server` (REST, WS, auth), React shell, `RecordBar`, `Timeline`, `ExchangeInspector` | Record and inspect a session entirely from the UI; 10k-event session scrolls smoothly |
+| 6 | Editing (`ActionEditor`, re-assign, `AssertionPicker`), `OutputPanel` + `VerifyReport`, `RedactionReport`, bundle export/import | Edit → regenerate → verify loop works; exported bundle imports on a second machine |
+| 7 | Hardening: acceptance suite, 30-minute soak (A14), unsupported-feature flags, Windows binary, README | All §8 criteria measured and recorded, pass or fail |
+
+### 7.3 Cut list, in order
+
+1. `AssertionPicker` (keep auto-generated status assertions only).
+2. Bundle import (keep export).
+3. Locator editing in the UI (keep CLI output and the review flags).
+
+Never cut: redaction, verification, unsupported-feature flags, explicit ambiguity, body-copy timeouts, profile cleanup.
+
+### 7.4 After the MVP
+
+| Phase | Items |
+|---|---|
+| v0.2 | OpenAPI across sessions, standalone mock server (`traceforge mock`), GraphQL-aware keys, WebSocket replay through `routeWebSocket`, HAR import as a `CaptureSource` |
+| v0.3 | Browser extension capture source, multi-tab, cross-origin frames, Tauri shell, macOS, Linux, Edge |
+| v0.4 | Contract drift: diff the observed contract against a declared OpenAPI file or an earlier recording, as a CI command |
+
+### 7.5 Commercial extension points (no core rewrite)
+
+| Future paid feature | Seam that already exists |
+|---|---|
+| Team sync and shared session library | `SessionStore` trait + versioned bundle format |
+| Hosted verification and flake analytics | `tf-verify` report format; `analyze`/`codegen` are pure and can run server-side |
+| Contract drift monitoring in CI | Endpoint projections with schemas and confidence |
+| Bug-report bundles from customers (web SDK) | `CaptureSource` trait + import-time redaction |
+| LLM step naming and assertion suggestions | Structured `AnalyzedSession` in, `user_edit` overlays out |
+| SSO, audit, policy-managed redaction rules | Redaction profile is data stored per session |
+| Other outputs (Cypress, k6, Postman collections) | `Generator` trait |
+
+Open-core line: capture, analysis, generation, verification and the bundle format stay open. Paid features are collaboration, hosting and governance.
+
+---
+
+## 8. Acceptance criteria
+
+Reference set: three open-source apps run locally from pinned commits (a todo SPA, a RealWorld "Conduit" implementation with auth and CRUD, a dashboard with pagination and polling), five scripted flows in total, each with a hand-labelled ground truth.
+
+| # | Area | Criterion | How measured |
+|---|---|---|---|
+| A1 | Capture completeness | ≥ 99% of fetch/XHR exchanges vs a DevTools HAR of the same scripted flow | Automated diff |
+| A2 | Body capture | ≥ 98% of API-class response bodies stored; every miss flagged | Count `body_state` |
+| A3 | Hermetic pass rate *(rev 2)* | 5/5 flows pass **10 consecutive runs** in mock mode with the backend unreachable; the backend request counter stays at 0 and no request leaves the machine | Playwright `--repeat-each=10` against a frontend-only server |
+| A4 | No hand edits | ≥ 4 of 5 flows pass A3 with zero edits to generated files | CI |
+| A5 | Live mode | ≥ 4 of 5 flows pass against the freshly seeded real backend | CI |
+| A6 | Locator quality | ≥ 80% of steps use role, label or test-id locators; 0 XPath | Static count over generated tests |
+| A7 | Attribution | ≥ 90% precision and ≥ 85% recall vs ground truth | Script |
+| A8 | Templating | ≥ 95% of endpoints templated correctly | Vs ground truth |
+| A9 | Redaction | 0 occurrences of 30 seeded secrets in the data directory, bundles and generated files | Byte-level grep in CI |
+| A10 | Code safety | 100% of generated files parse; injection corpus (200 hostile strings) yields only inert literals | Parser + property test |
+| A11 | No sleeps | 0 `waitForTimeout` in generated code | grep |
+| A12 | Honest failure | Each of 6 unsupported features (WebSocket, cross-origin frame, popup, upload, canvas, service worker) produces a visible flag in a fixture page test | Integration test |
+| A13 | Recorder overhead *(rev 2)* | **At most +10 ms** median page load and **at most +2 ms** per API call, against the same baseline and conditions as SPIKES.md (spike app on localhost, same machine, 30 alternating runs); < 2 ms per action handler | `perf` harness, baseline and capture alternated |
+| A14 | Recorder resources *(rev 2)* | **30-minute recording** with continuous traffic: < 250 MB working set, no growth trend after warm-up, zero requests lost against the server counter | Soak test, memory sampled every 30 s |
+| A15 | Analysis speed | 5,000-exchange session analysed in < 2 s | Benchmark |
+| A16 | UI responsiveness | 10,000 timeline rows: scroll frames < 16 ms p95, row expand < 100 ms | Browser performance trace |
+| A17 | Local API security | Requests without token, with foreign Origin, or with foreign Host all rejected | Integration tests |
+| A18 | Crash safety | Killing the daemon mid-recording loses < 100 ms of events and the session opens afterwards | Test |
+| A19 | Time to first test | New user goes from install to a green generated test in < 5 minutes on the todo app | Manual, 3 people |
+| A20 | Offline | The whole record → verify loop works with no internet access once the browser is installed | Manual |
+| A21 | Hung browser *(rev 2)* | With the Chrome process suspended, the recorder ends the session as `browser_unresponsive` within 15 s, kills the browser, leaves a valid session and no orphan process | Integration test (process suspended through the OS) |
+| A22 | Stalled body *(rev 2)* | A response whose body never completes delays no other exchange by more than 100 ms and is closed within 2.5 s as `unavailable(timeout)`; the page request is continued | Integration test with a server endpoint that stalls mid-body |
+| A23 | Streaming responses *(rev 2)* | A `text/event-stream` response is delivered to the page without added delay per event (< 50 ms), is recorded as `skipped_streaming`, and does not block finalisation of other exchanges | Integration test with an SSE endpoint |
+| A24 | Crash-recovery profile cleanup *(rev 2)* | After the recorder is killed, the next start removes its browser profile; profiles of a running recorder are untouched | Integration test: kill a recorder process, start cleanup, check both |
+| A25 | Final scrub *(rev 2)* | A secret first seen unlabelled and labelled later is absent from the finalised session and from every export; an unfinalised session cannot be exported | Unit and integration tests |
+| A26 | Rapid successive clicks *(rev 2)* | For click pairs 20, 50, 100, 250 and 500 ms apart, each firing immediate and delayed requests: **zero** requests attributed with assertable confidence to the wrong click; uncertain ones are `ambiguous` with both candidates | Labelled integration tests |
+| A27 | Unknown secrets *(rev 2)* | Unlabelled random tokens of 20+ characters in bodies, headers, query strings and URL paths are absent from disk | Unit tests plus the seeded-secret scan with unlabelled seeds |
+
+A criterion that fails on day 7 is reported as failed in the release notes. It is not relaxed after the fact.
+
+## 9. Testing strategy
+
+| Layer | What | Tools |
+|---|---|---|
+| Unit | Redaction rules, templating, volatile detection, schema merge, fixture keys, escaping | `cargo test`, `proptest` |
+| Golden | Checked-in `.tfrec` bundles → analysis and generated files must match snapshots byte for byte | `insta` |
+| Property / fuzz | Escaper (output always parses to the same string), redactor (seeded secret never survives), bundle importer (hostile zips) | `proptest`, `cargo-fuzz` on the importer |
+| Recorder | Locator candidates and event coalescing on fixture HTML pages | Playwright component-style tests against the recorder bundle |
+| Integration | Daemon + headless Chromium against the reference apps, driven by scripted CDP input | `cargo test --features e2e` |
+| End to end | record → analyze → generate → verify, criteria A1–A12 and A21–A27 | Windows |
+| UI | Component tests for timeline and editors; one Playwright smoke test of the whole UI | Vitest, Playwright |
+| Performance | A13–A16 as benchmarks with thresholds | `criterion`, soak script |
+| Security | A9, A10, A17 as permanent CI gates | — |
+
+Determinism rule: generators take no clock and no random source. Same bundle and same options give the same bytes. That is what makes golden tests and reproducible bug reports possible.
+
+---
+
+## 10. Decisions and evidence
+
+### 10.1 Decisions taken
+
+| Date | Decision |
+|---|---|
+| 2026-11-14 | Narrowed MVP approved: verified hermetic tests. Spikes before production code. |
+| 2026-11-15 | The ten design changes from SPIKES.md approved (now D3, D13–D18, A3, A13). |
+| 2026-11-15 | All three security gaps to be addressed: final scrub, crash-recovery profile cleanup, conservative handling of unknown values. |
+| 2026-11-15 | Body copying must be concurrent, bounded, cancellable. Attribution must keep uncertainty explicit. |
+| 2026-11-15 | API documentation stays cut. macOS, Linux and Edge are outside the MVP. Budgets: +10 ms page load, +2 ms per API call. |
+
+### 10.2 Evidence ledger
+
+A security, reliability or performance requirement is **not done** until it has a row here with a command anyone can run and the observed result. "Implemented" without a row means untested.
+
+| Date | Requirement | Command | Result |
+|---|---|---|---|
+| 2026-11-15 | D18: ambiguous and low-confidence attributions cannot produce a wait or assertion (model level) | `cargo test -p tf-model` | 5 passed |
+| 2026-11-15 | D17 layer 1: labelled and pattern redaction, value tracking | `cargo test -p tf-redact` | 45 passed (includes the rows below) |
+| 2026-11-15 | A27 / D17 layer 2: unlabelled high-entropy values in bodies, headers, query strings and URL paths | `cargo test -p tf-redact opaque` | 7 passed |
+| 2026-11-15 | A25 (unit part) / D17 layer 3: final scrub removes a secret written before it was labelled | `cargo test -p tf-redact finalize` | 1 passed |
+| 2026-11-15 | Remaining redaction gaps are demonstrated, not assumed | `cargo test -p tf-redact gap_` | 5 passed: low-entropy unlabelled secret; same before finalise; hex-encoded copy; short secret echoed; unlabelled token under 20 characters |
+| 2026-11-15 | D3: Chrome 157 launches over a pipe, answers CDP, closes cleanly, profile deleted | `cargo test -p tf-capture --test browser launches` | passed; first reply 232 ms |
+| 2026-11-15 | D16: dropping a running browser kills it and deletes its profile | `cargo test -p tf-capture --test browser dropping` | passed |
+| 2026-11-15 | **A24**: recorder killed with TerminateProcess; orphan browser gone; next start removes its profile; a running recorder's profile untouched | `cargo test -p tf-capture --test browser recorder_killed -- --nocapture` | passed; orphan browser gone after 439 ms |
+
+**Not yet evidenced** (no row, so not done): A13 budgets with the production pipeline, A14 30-minute soak, A21 hung browser, A22 stalled body, A23 streaming, A25 integration part (quarantine and export block), A26 rapid clicks, A9 seeded-secret scan through the production writer.
+
+<!-- ledger rows -->
