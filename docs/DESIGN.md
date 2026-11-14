@@ -224,7 +224,7 @@ CDP events ─► normaliser ─► bounded channel (10k) ─► redactor ─►
 
 | Outcome | When |
 |---|---|
-| `action` (high confidence) | The request starts within 100 ms of exactly one action. Basis: `sync` |
+| `action` (high confidence) | The browser reported the request between that action's "dispatch began" and "dispatch ended" messages on its ordered event stream. No clocks are involved (a clock-based version could not separate a field's change event from the click that follows it in the same millisecond). If the page never reports the end of a dispatch, the evidence is discarded. Basis: `sync` |
 | `action` (medium) | It starts while, or within 100 ms after, another request already attributed to exactly one action completes (an awaited chain). Redirect hops and preflights inherit their parent. Basis: `chain` |
 | `action` (low) | Exactly one action lies in the 10 s window and neither rule above applies. Basis: `window`. Below the assertion threshold |
 | `ambiguous` | Two or more actions are plausible: rapid successive clicks, or a delayed request with several actions in the window. All candidates are stored with scores |
@@ -521,7 +521,8 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | Increment 4, D3: async CDP client over the pipe; 200 concurrent calls resolve; replies matched to their calls | `cargo test -p tf-capture --test cdp` | 7 passed |
 | 2026-11-15 | A21 (client half): a call to a suspended Chrome returns `Timeout` at its deadline, leaves no pending entry, and the client works again after resume | `cargo test -p tf-capture --test cdp hung_browser -- --nocapture` | passed; returned after 1002 ms with a 1 s timeout |
 | 2026-11-15 | Cancelled call leaves nothing behind; killed browser fails waiting calls immediately and ends the event stream | `cargo test -p tf-capture --test cdp -- cancelled killed` | passed; waiting call released 1259 ms after kill |
-| 2026-11-15 | Increment 5, D18 rules: sync dispatch, awaited chain, ambiguity, polling, page load, manual kept | `cargo test -p tf-analyze` | 12 passed |
+| 2026-11-15 | Increment 5, D18 rules: sync dispatch, awaited chain, ambiguity, polling, page load, manual kept | `cargo test -p tf-analyze` | 13 passed |
+| 2026-11-15 | Capture suite is stable under parallel load (found and fixed: inherited pipe handle hid browser exit; clock-based dispatch evidence was ambiguous for same-millisecond events) | `for i in 1..10: cargo test -p tf-capture --test capture` | 10 runs, 10/10 tests each |
 | 2026-11-15 | Regression 1 for the 66% failure: body the page never reads is captured and the exchange is closed | `cargo test -p tf-capture --test capture regression_body -- --nocapture` | passed; 3 polling calls, all captured |
 | 2026-11-15 | Regression 2: response read, then immediate navigation (login then redirect) | `cargo test -p tf-capture --test capture regression_response -- --nocapture` | passed; 20/20 bodies captured |
 | 2026-11-15 | Regression 3: bursts cut off by navigation and reload; every request recorded; bodies for everything the page received | `cargo test -p tf-capture --test capture regression_every -- --nocapture` | passed; server received 305, recorded 315; 151/151 = 100% of responses the page received (original design: 66%); 161 cut off before the page got a response |

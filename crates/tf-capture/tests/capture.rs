@@ -11,15 +11,21 @@ use tokio::task::JoinHandle;
 
 type Log = Arc<Mutex<Vec<(Instant, Captured)>>>;
 
+/// Several of these tests assert timings. Ten Chromes at once on one machine distort them,
+/// so at most two sessions run at a time however many test threads there are.
+static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 struct Session {
     h: Handle,
     page: Page,
     log: Log,
     collector: JoinHandle<()>,
+    _gate: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Session {
     async fn start(name: &str, server: &Server) -> Session {
+        let _gate = GATE.acquire().await.unwrap();
         let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name) }).await.unwrap();
         let (_, closed) = tokio::sync::mpsc::unbounded_channel();
         let mut events = std::mem::replace(&mut h.events, closed);
@@ -32,7 +38,7 @@ impl Session {
         });
         let page = Page { cdp: h.cdp.clone(), session: h.page.clone() };
         page.wait_for("location.pathname==='/' && document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
-        Session { h, page, log, collector }
+        Session { h, page, log, collector, _gate }
     }
 
     /// Wait until an event matching `pred` has been captured.
@@ -310,7 +316,6 @@ async fn login_flow_actions_and_attribution() {
     assert_eq!(kinds, vec![(ActionKind::Fill, "username"), (ActionKind::Fill, "password"), (ActionKind::Click, ""), (ActionKind::Fill, "item"), (ActionKind::Click, "")]);
     assert_eq!(actions[0].1.value.as_deref(), Some("demo"));
     assert!(actions[1].1.secret && actions[1].1.value.is_none(), "the typed password must never leave the page");
-    assert!(actions.iter().all(|(_, a)| a.task_end_ms.is_some()), "every action should report the end of its dispatch");
     assert!(!format!("{:?}", actions).contains(&password));
 
     // Unredacted at this layer: the login request body really contains the password.
@@ -333,6 +338,7 @@ async fn login_flow_actions_and_attribution() {
         }
     }
     assert_eq!(login.attribution.assertable_action(), Some(click("signin")), "{:?}", login.attribution);
+    assert_eq!(login.issued_by, actions.iter().find(|(_, a)| test_id(a) == Some("signin")).map(|(_, a)| a.id), "dispatch evidence must name the sign-in click");
     let post = recs.iter().find_map(|r| match &r.event { Event::Exchange(e) if e.method == "POST" && e.url.contains("/api/items") => Some(e), _ => None }).unwrap();
     assert_eq!(post.attribution.assertable_action(), Some(click("add")), "{:?}", post.attribution);
     assert!(ambiguous >= 1, "the follow-up requests after 'add' have several plausible causes and must say so");
@@ -363,10 +369,9 @@ async fn rapid_successive_clicks_are_never_confidently_misattributed() {
     let mut recs = records(log);
     tf_analyze::attribute(&mut recs);
 
-    let actions: std::collections::HashMap<u64, (&str, f64, Option<f64>)> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some((r.seq, (test_id(a)?, r.wall_ms, a.task_end_ms))), _ => None }).collect();
+    let actions: std::collections::HashMap<u64, (&str, f64)> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some((r.seq, (test_id(a)?, r.wall_ms))), _ => None }).collect();
     assert_eq!(actions.len(), 2 * 5 * TRIALS, "every click must be recorded");
     let (mut wrong, mut now_right, mut now_total, mut late_right, mut late_ambiguous, mut late_total) = (0, 0, 0, 0, 0, 0);
-    let (mut min_lead, mut max_lead) = (f64::MAX, f64::MIN);
     for r in &recs {
         let Event::Exchange(e) = &r.event else { continue };
         let Some(truth) = cause(&e.url).filter(|c| c.starts_with("rc-")) else { continue };
@@ -374,13 +379,7 @@ async fn rapid_successive_clicks_are_never_confidently_misattributed() {
         if immediate { now_total += 1 } else { late_total += 1 }
         match e.attribution.assertable_action() {
             Some(seq) if actions[&seq].0 == truth => {
-                if immediate {
-                    now_right += 1;
-                    min_lead = min_lead.min(r.wall_ms - actions[&seq].1);
-                    max_lead = max_lead.max(r.wall_ms - actions[&seq].2.unwrap());
-                } else {
-                    late_right += 1
-                }
+                if immediate { now_right += 1 } else { late_right += 1 }
             }
             Some(seq) => { wrong += 1; println!("WRONG: {} attributed to {} ({:?})", e.url, actions[&seq].0, e.attribution); }
             None => if let Attribution::Ambiguous { candidates } = &e.attribution {
@@ -390,9 +389,11 @@ async fn rapid_successive_clicks_are_never_confidently_misattributed() {
         }
     }
     println!("rapid clicks: {} requests; confidently wrong {wrong}", now_total + late_total);
-    println!("  immediate: {now_right}/{now_total} confidently correct (request started {min_lead:.2} ms after the action at the earliest, {max_lead:.2} ms after dispatch end at the latest)");
+    println!("  immediate: {now_right}/{now_total} confidently correct");
     println!("  delayed:   {late_right}/{late_total} confidently correct, {late_ambiguous} ambiguous with the true cause among the candidates");
     assert_eq!((now_total, late_total), (2 * 5 * TRIALS, 2 * 5 * TRIALS));
     assert_eq!(wrong, 0);
-    assert!(now_right * 10 >= now_total * 9, "the synchronous-dispatch evidence should identify at least 90% of immediate requests");
+    assert_eq!(now_right, now_total, "every request issued during a click's dispatch must be attributed to that click");
+    let late_by: Vec<_> = recs.iter().filter_map(|r| match &r.event { Event::Exchange(e) if e.url.contains("when=late") => e.issued_by, _ => None }).collect();
+    assert!(late_by.is_empty(), "a timer-fired request must never carry dispatch evidence: {late_by:?}");
 }

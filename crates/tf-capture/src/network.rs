@@ -112,6 +112,9 @@ struct Open {
     last: Instant,
     streaming: bool,
     ended_ms: Option<f64>,
+    /// Action being dispatched when this request was reported, and whether that dispatch then ended cleanly.
+    issued_by: Option<u64>,
+    issued_confirmed: bool,
 }
 
 pub struct Network {
@@ -125,12 +128,31 @@ pub struct Network {
     extra_req: HashMap<String, Headers>,
     extra_res: HashMap<String, Headers>,
     body_tx: mpsc::UnboundedSender<BodyResult>,
+    /// The action whose dispatch is in progress, per the browser's event order.
+    dispatching: Option<u64>,
     pub stats: Stats,
 }
 
 impl Network {
     pub fn new(cdp: Cdp, session: String, body_tx: mpsc::UnboundedSender<BodyResult>) -> Network {
-        Network { cdp, session, open: HashMap::new(), bodies: HashMap::new(), copying: HashMap::new(), extra_req: HashMap::new(), extra_res: HashMap::new(), body_tx, stats: Stats::default() }
+        Network { cdp, session, open: HashMap::new(), bodies: HashMap::new(), copying: HashMap::new(), extra_req: HashMap::new(), extra_res: HashMap::new(), body_tx, dispatching: None, stats: Stats::default() }
+    }
+
+    /// The browser reported that an action started dispatching. Requests reported from now until
+    /// `end_dispatch` were issued by it: nothing else runs on the page's thread in between.
+    pub fn begin_dispatch(&mut self, action: u64) {
+        self.dispatching = Some(action);
+    }
+
+    /// `clean`: the page reported the end of this dispatch. If it did not (a handler stopped propagation,
+    /// the page navigated), the window's end is unknown and the evidence is discarded.
+    pub fn end_dispatch(&mut self, action: u64, clean: bool) {
+        if self.dispatching == Some(action) {
+            self.dispatching = None;
+        }
+        for o in self.open.values_mut().filter(|o| o.issued_by == Some(action) && !o.issued_confirmed) {
+            if clean { o.issued_confirmed = true } else { o.issued_by = None }
+        }
     }
 
     pub fn copies_in_flight(&self) -> usize {
@@ -141,7 +163,9 @@ impl Network {
         let id = p["requestId"].as_str().unwrap_or("").to_string();
         match method {
             "Network.requestWillBeSent" => {
+                let mut inherited = (self.dispatching, false);
                 if let (Some(rr), Some(mut prev)) = (p.get("redirectResponse"), self.open.remove(&id)) {
+                    inherited = (prev.issued_by, prev.issued_confirmed); // a redirect hop belongs to its first request
                     prev.status = rr["status"].as_u64().map(|s| s as u16);
                     prev.res_headers = headers(&rr["headers"]);
                     self.close(prev, Completion::Redirect, out);
@@ -155,6 +179,7 @@ impl Network {
                     req_headers: headers(&r["headers"]), post: r["postData"].as_str().map(String::from), status: None,
                     res_headers: Headers::new(), mime: String::new(), loader: p["loaderId"].as_str().unwrap_or("").into(),
                     has_response: false, last: Instant::now(), streaming: p["type"] == "EventSource", ended_ms: None,
+                    issued_by: inherited.0, issued_confirmed: inherited.1,
                 });
             }
             // ExtraInfo carries the real Cookie and Set-Cookie headers.
@@ -310,6 +335,7 @@ impl Network {
                 request_id: o.id, resource_type: o.rtype, method: o.method, url: o.url, req_headers: o.req_headers, req_body: o.post,
                 status: o.status, res_headers: o.res_headers, mime: o.mime, res_body, body, completion,
                 attribution: Attribution::Unanalyzed, ended_ms: o.ended_ms,
+                issued_by: o.issued_by.filter(|_| o.issued_confirmed),
             }),
         });
     }

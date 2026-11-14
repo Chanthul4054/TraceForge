@@ -49,6 +49,8 @@ pub enum EndReason {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Action {
+    /// Unique within the session. An exchange names it in `issued_by`.
+    pub id: u64,
     pub action: ActionKind,
     pub locators: Vec<Locator>,
     /// Typed text. Always `None` when `secret` is true: the value never leaves the page.
@@ -57,9 +59,6 @@ pub struct Action {
     pub field_name: String,
     pub url: String,
     pub top_frame: bool,
-    /// When the page finished dispatching the event (page clock, ms). A request that starts between the
-    /// action time and this was issued synchronously by the action. `None` if the page never reported it.
-    pub task_end_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +95,9 @@ pub struct Exchange {
     pub attribution: Attribution,
     /// Wall-clock end of the response, when Chrome reported one. The record's `wall_ms` is the request start.
     pub ended_ms: Option<f64>,
+    /// Id of the action that was being dispatched when the browser reported this request, if any.
+    /// Taken from the order of the browser's event stream, not from clocks.
+    pub issued_by: Option<u64>,
 }
 
 /// Why a response body is or is not present. A missing body is never represented as an empty one.
@@ -190,7 +192,7 @@ mod tests {
             request_id: "r1".into(), resource_type: "Fetch".into(), method: "POST".into(), url: "http://a.test/api/x".into(),
             req_headers: Headers::from([("content-type".into(), "application/json".into())]), req_body: Some("{}".into()),
             status: Some(201), res_headers: Headers::new(), mime: "application/json".into(), res_body: Some("{\"id\":1}".into()),
-            body: BodyState::Captured, completion: Completion::Finished, attribution, ended_ms: Some(1794666839900.0),
+            body: BodyState::Captured, completion: Completion::Finished, attribution, ended_ms: Some(1794666839900.0), issued_by: Some(4),
         }
     }
     fn roundtrip(event: Event) {
@@ -204,7 +206,7 @@ mod tests {
         roundtrip(Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "Chrome/157".into(), target_url: "http://a.test".into() });
         roundtrip(Event::Navigation { url: "http://a.test/".into() });
         roundtrip(Event::Action(Action {
-            action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, task_end_ms: Some(1794666839812.0),
+            action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, id: 4,
             locators: vec![Locator::Label { name: "Password".into(), unique: true }, Locator::Css { value: "#password".into(), unique: true },
                            Locator::TestId { value: "pw".into(), unique: false }, Locator::Role { role: "textbox".into(), name: "Password".into(), unique: true }],
         }));

@@ -19,7 +19,7 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(4);
 /// No heartbeat answer for this long: the browser is hung.
 pub const UNRESPONSIVE_AFTER: Duration = Duration::from_secs(10);
-/// An action waits this long for the page to report the end of its dispatch.
+/// An action waits this long for the page to report the end of its dispatch; after that the evidence is dropped.
 const ACTION_END_WAIT: Duration = Duration::from_millis(250);
 const MAX_PAGE_MESSAGE: usize = 64 * 1024;
 
@@ -141,9 +141,9 @@ struct PageMessage {
     top: bool,
 }
 
-/// An action held briefly until the page reports that its dispatch finished.
+/// An action whose dispatch the page has not yet reported as finished.
 struct PendingAction {
-    id: u64,
+    page_id: u64,
     wall_ms: f64,
     action: Action,
     since: Instant,
@@ -151,54 +151,59 @@ struct PendingAction {
 
 struct Actions {
     pending: Option<PendingAction>,
+    next_id: u64,
 }
 impl Actions {
-    fn flush(&mut self, out: &mut Vec<Captured>) {
+    /// Write out the pending action. `clean`: its dispatch ended with the page's own "end" message.
+    fn finish(&mut self, clean: bool, net: &mut Network, out: &mut Vec<Captured>) {
         if let Some(p) = self.pending.take() {
+            net.end_dispatch(p.action.id, clean);
             out.push(Captured { wall_ms: p.wall_ms, event: Event::Action(p.action) });
         }
     }
-    fn flush_if_due(&mut self, out: &mut Vec<Captured>) {
+    fn finish_if_overdue(&mut self, net: &mut Network, out: &mut Vec<Captured>) {
         if self.pending.as_ref().is_some_and(|p| p.since.elapsed() > ACTION_END_WAIT) {
-            self.flush(out);
+            self.finish(false, net, out);
         }
     }
-    fn on_message(&mut self, payload: &str, stats: &mut Stats, out: &mut Vec<Captured>) {
+    fn on_message(&mut self, payload: &str, net: &mut Network, out: &mut Vec<Captured>) {
         let msg = match serde_json::from_str::<PageMessage>(payload) {
             Ok(m) if payload.len() <= MAX_PAGE_MESSAGE && m.t.is_finite() => m,
             _ => {
-                stats.rejected_page_messages += 1;
+                net.stats.rejected_page_messages += 1;
                 return;
             }
         };
         match msg.kind.as_str() {
             "doc" if msg.top => {
-                self.flush(out);
+                self.finish(false, net, out);
                 out.push(Captured { wall_ms: msg.t, event: Event::Navigation { url: msg.url } });
             }
             "doc" => {}
             "click" | "fill" => {
-                self.flush(out);
-                stats.actions += 1;
+                self.finish(false, net, out);
+                net.stats.actions += 1;
+                self.next_id += 1;
                 let fill = msg.kind == "fill";
+                net.begin_dispatch(self.next_id);
                 self.pending = Some(PendingAction {
-                    id: msg.id, wall_ms: msg.t, since: Instant::now(),
+                    page_id: msg.id, wall_ms: msg.t, since: Instant::now(),
                     action: Action {
+                        id: self.next_id,
                         action: if fill { ActionKind::Fill } else { ActionKind::Click },
                         locators: msg.locators,
                         // Enforced here as well as in the page and the redactor.
                         value: if msg.secret || !fill { None } else { msg.value },
-                        secret: msg.secret, field_name: msg.name, url: msg.url, top_frame: msg.top, task_end_ms: None,
+                        secret: msg.secret, field_name: msg.name, url: msg.url, top_frame: msg.top,
                     },
                 });
             }
             "end" => {
-                if let Some(p) = self.pending.as_mut().filter(|p| p.id == msg.id) {
-                    p.action.task_end_ms = Some(msg.t.max(p.wall_ms));
-                    self.flush(out);
+                if self.pending.as_ref().is_some_and(|p| p.page_id == msg.id) {
+                    self.finish(true, net, out);
                 }
             }
-            _ => stats.rejected_page_messages += 1,
+            _ => net.stats.rejected_page_messages += 1,
         }
     }
 }
@@ -206,7 +211,7 @@ impl Actions {
 async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::UnboundedReceiver<Value>, out_tx: mpsc::UnboundedSender<Captured>, mut stop: oneshot::Receiver<()>) -> Stats {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel::<BodyResult>();
     let mut net = Network::new(cdp.clone(), page.clone(), body_tx);
-    let mut actions = Actions { pending: None };
+    let mut actions = Actions { pending: None, next_id: 0 };
     let mut out: Vec<Captured> = Vec::new();
 
     // Heartbeat: a browser that is alive but hung sends no events and closes no pipe.
@@ -234,7 +239,12 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
             _ = &mut stop => break EndReason::Stopped,
             _ = tick.tick() => {
                 net.sweep(&mut out);
-                actions.flush_if_due(&mut out);
+                actions.finish_if_overdue(&mut net, &mut out);
+                // Do not rely on the pipe closing: another process started by this one may have inherited
+                // the browser's end of it, which keeps the pipe open after the browser is gone.
+                if browser.has_exited() {
+                    break if browser.exit_code() == Some(0) { EndReason::BrowserClosed } else { EndReason::BrowserCrashed };
+                }
                 if last_pong.elapsed() > UNRESPONSIVE_AFTER {
                     break EndReason::BrowserUnresponsive;
                 }
@@ -247,7 +257,7 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
                     last_pong = Instant::now(); // any event proves the browser is alive
                     let (method, p) = (ev["method"].as_str().unwrap_or(""), &ev["params"]);
                     match method {
-                        "Runtime.bindingCalled" if p["name"] == "__tf" => actions.on_message(p["payload"].as_str().unwrap_or(""), &mut net.stats, &mut out),
+                        "Runtime.bindingCalled" if p["name"] == "__tf" => actions.on_message(p["payload"].as_str().unwrap_or(""), &mut net, &mut out),
                         "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                             while let Ok(b) = body_rx.try_recv() { net.on_body(b, &mut out); }
                             net.on_navigation(p["frame"]["loaderId"].as_str().unwrap_or(""), &mut out);
@@ -269,7 +279,7 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
     while let Ok(b) = body_rx.try_recv() {
         net.on_body(b, &mut out);
     }
-    actions.flush(&mut out);
+    actions.finish(false, &mut net, &mut out);
     net.close_all(&mut out);
     out.push(Captured { wall_ms: now_ms(), event: Event::SessionEnded { reason } });
     for c in out.drain(..) {

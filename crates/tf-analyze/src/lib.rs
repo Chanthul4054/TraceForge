@@ -2,19 +2,22 @@
 //!
 //! The rule that matters: a request is attributed with assertable confidence only on evidence that
 //! excludes every other action. When two actions are plausible the result is `Ambiguous`, never a guess.
+//!
+//! The strong evidence is `Exchange::issued_by`, set by the capture layer when the browser reported the
+//! request between "action began dispatching" and "action finished dispatching" on its ordered event
+//! stream. It involves no clocks. Everything else here is timing, and timing alone never yields
+//! assertable confidence unless only one action could be the cause.
 use std::collections::{HashMap, HashSet};
 use tf_model::*;
 
-/// Slack around an action's dispatch window. The page clock (`Date.now()`) is whole milliseconds, rounded
-/// down, so the true window can extend up to 1 ms past the reported end; 0.5 ms covers clock jitter.
-pub const SYNC_BEFORE_MS: f64 = 0.5;
-pub const SYNC_AFTER_MS: f64 = 1.5;
 /// How far back an action can be and still be a candidate cause.
 pub const WINDOW_MS: f64 = 10_000.0;
 /// A request starting this soon after another one ends may be the next step of an awaited chain.
 pub const CHAIN_GAP_MS: f64 = 100.0;
+/// Page and browser clocks are compared only to order actions against requests; allow for rounding.
+const CLOCK_SLACK_MS: f64 = 2.0;
 
-/// Confidence by evidence: synchronous start, then each further hop of an awaited chain.
+/// Confidence by evidence: issued during dispatch, then each further hop of an awaited chain.
 const CHAIN_CONFIDENCE: [f32; 4] = [0.95, 0.9, 0.85, 0.8];
 
 pub fn is_api(e: &Exchange) -> bool {
@@ -27,13 +30,8 @@ fn endpoint(e: &Exchange) -> String {
 
 struct Act {
     seq: u64,
+    id: u64,
     start: f64,
-    end: f64,
-}
-impl Act {
-    fn dispatched(&self, t: f64) -> bool {
-        t >= self.start - SYNC_BEFORE_MS && t <= self.end + SYNC_AFTER_MS
-    }
 }
 
 /// A request already attributed to one action with assertable confidence; later requests may chain from it.
@@ -46,13 +44,7 @@ struct Resolved {
 
 /// Fill in `attribution` on every API exchange. Attributions set by the user (`Basis::Manual`) are kept.
 pub fn attribute(records: &mut [Record]) {
-    let mut acts: Vec<Act> = records
-        .iter()
-        .filter_map(|r| match &r.event {
-            Event::Action(a) => Some(Act { seq: r.seq, start: r.wall_ms, end: a.task_end_ms.unwrap_or(r.wall_ms).max(r.wall_ms) }),
-            _ => None,
-        })
-        .collect();
+    let mut acts: Vec<Act> = records.iter().filter_map(|r| match &r.event { Event::Action(a) => Some(Act { seq: r.seq, id: a.id, start: r.wall_ms }), _ => None }).collect();
     acts.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut navs: Vec<f64> = records.iter().filter(|r| matches!(r.event, Event::Navigation { .. })).map(|r| r.wall_ms).collect();
     navs.sort_by(f64::total_cmp);
@@ -61,19 +53,19 @@ pub fn attribute(records: &mut [Record]) {
     order.sort_by(|&a, &b| records[a].wall_ms.total_cmp(&records[b].wall_ms));
 
     // Polling: one endpoint, three or more requests at a steady interval, none issued by an action's dispatch.
-    let mut times: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut samples: HashMap<String, Vec<(f64, bool)>> = HashMap::new();
     for &i in &order {
         if let Event::Exchange(e) = &records[i].event {
-            times.entry(endpoint(e)).or_default().push(records[i].wall_ms);
+            samples.entry(endpoint(e)).or_default().push((records[i].wall_ms, e.issued_by.is_some()));
         }
     }
-    let background: HashSet<String> = times
+    let background: HashSet<String> = samples
         .into_iter()
-        .filter(|(_, t)| {
-            if t.len() < 3 || t.iter().any(|&x| acts.iter().any(|a| a.dispatched(x))) {
+        .filter(|(_, s)| {
+            if s.len() < 3 || s.iter().any(|(_, by_action)| *by_action) {
                 return false;
             }
-            let mut gaps: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).collect();
+            let mut gaps: Vec<f64> = s.windows(2).map(|w| w[1].0 - w[0].0).collect();
             gaps.sort_by(f64::total_cmp);
             let median = gaps[gaps.len() / 2];
             median >= 500.0 && gaps.iter().all(|g| g / median > 0.6 && g / median < 1.6)
@@ -86,7 +78,7 @@ pub fn attribute(records: &mut [Record]) {
         let t = records[i].wall_ms;
         let Event::Exchange(e) = &mut records[i].event else { continue };
         if !matches!(e.attribution, Attribution::Action { basis: Basis::Manual, .. }) {
-            let (attribution, depth) = decide(t, &endpoint(e), &acts, &navs, &background, &resolved);
+            let (attribution, depth) = decide(t, e, &acts, &navs, &background, &resolved);
             e.attribution = attribution;
             if let (Some(action), Some(depth)) = (e.attribution.assertable_action(), depth) {
                 resolved.push(Resolved { start: t, end: e.ended_ms, action, depth });
@@ -95,27 +87,21 @@ pub fn attribute(records: &mut [Record]) {
     }
 }
 
-fn decide(t: f64, endpoint: &str, acts: &[Act], navs: &[f64], background: &HashSet<String>, resolved: &[Resolved]) -> (Attribution, Option<usize>) {
-    if background.contains(endpoint) {
+fn decide(t: f64, e: &Exchange, acts: &[Act], navs: &[f64], background: &HashSet<String>, resolved: &[Resolved]) -> (Attribution, Option<usize>) {
+    // Strongest evidence, and the only kind that needs no clock: the browser reported this request
+    // while exactly this action was being dispatched.
+    if let Some(a) = e.issued_by.and_then(|id| acts.iter().find(|a| a.id == id)) {
+        return (Attribution::Action { action_seq: a.seq, confidence: CHAIN_CONFIDENCE[0], basis: Basis::Sync }, Some(0));
+    }
+    if background.contains(&endpoint(e)) {
         return (Attribution::Background, None);
     }
     // Only actions in the current document can have caused this request.
     let doc_start = navs.iter().rev().find(|&&n| n <= t).copied().unwrap_or(f64::MIN);
-    let live: Vec<&Act> = acts.iter().filter(|a| a.start >= doc_start && a.start - SYNC_BEFORE_MS <= t).collect();
+    let live: Vec<&Act> = acts.iter().filter(|a| a.start >= doc_start && a.start <= t + CLOCK_SLACK_MS).collect();
     if live.is_empty() {
         return (Attribution::PageLoad, None);
     }
-
-    // Strongest evidence: the request started while exactly one action was being dispatched.
-    let sync: Vec<&&Act> = live.iter().filter(|a| a.dispatched(t)).collect();
-    if sync.len() == 1 {
-        return (Attribution::Action { action_seq: sync[0].seq, confidence: CHAIN_CONFIDENCE[0], basis: Basis::Sync }, Some(0));
-    }
-    if sync.len() > 1 {
-        let score = 1.0 / sync.len() as f32;
-        return (Attribution::Ambiguous { candidates: sync.iter().map(|a| Candidate { action_seq: a.seq, score }).collect() }, None);
-    }
-
     let candidates: Vec<&&Act> = live.iter().filter(|a| t - a.start <= WINDOW_MS).collect();
     match candidates.len() {
         0 => (Attribution::Unattributed, None),
@@ -134,7 +120,7 @@ fn decide(t: f64, endpoint: &str, acts: &[Act], navs: &[f64], background: &HashS
         _ => {
             // Several possible causes and no evidence that excludes any: say so. More recent scores higher,
             // but the scores are a hint for a reviewer, never a decision.
-            let w: Vec<f32> = candidates.iter().map(|a| 1.0 / (1.0 + ((t - a.start) / 1000.0) as f32)).collect();
+            let w: Vec<f32> = candidates.iter().map(|a| 1.0 / (1.0 + ((t - a.start).max(0.0) / 1000.0) as f32)).collect();
             let total: f32 = w.iter().sum();
             (Attribution::Ambiguous { candidates: candidates.iter().zip(w).map(|(a, w)| Candidate { action_seq: a.seq, score: w / total }).collect() }, None)
         }
@@ -157,15 +143,18 @@ mod tests {
         fn nav(&mut self, at: f64) {
             self.push(at, Event::Navigation { url: "http://a.test/".into() });
         }
-        /// An action whose dispatch took `task` ms.
-        fn click(&mut self, at: f64, task: f64) -> u64 {
-            self.push(at, Event::Action(Action { action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true, task_end_ms: Some(T0 + at + task) }))
+        /// Returns the record seq. The action id is seq + 1000, so tests cannot confuse the two.
+        fn click(&mut self, at: f64) -> u64 {
+            let id = self.0.len() as u64 + 1001;
+            self.push(at, Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true }))
         }
-        fn req(&mut self, at: f64, took: f64, path: &str) -> u64 {
+        /// `by`: seq of the action that was dispatching when the browser reported this request, if any.
+        fn req(&mut self, at: f64, took: f64, path: &str, by: Option<u64>) -> u64 {
             self.push(at, Event::Exchange(Exchange {
                 request_id: format!("r{at}"), resource_type: "Fetch".into(), method: "GET".into(), url: format!("http://a.test{path}"),
                 req_headers: Headers::new(), req_body: None, status: Some(200), res_headers: Headers::new(), mime: "application/json".into(), res_body: None,
                 body: BodyState::Captured, completion: Completion::Finished, attribution: Attribution::Unanalyzed, ended_ms: Some(T0 + at + took),
+                issued_by: by.map(|seq| seq + 1000),
             }))
         }
         fn run(mut self) -> HashMap<u64, Attribution> {
@@ -185,23 +174,45 @@ mod tests {
     #[test]
     fn request_issued_during_dispatch_is_confident() {
         let mut b = b();
-        let a = b.click(1000.0, 3.0);
-        let r = b.req(1001.2, 20.0, "/api/save");
+        let a = b.click(1000.0);
+        let r = b.req(1001.2, 20.0, "/api/save", Some(a));
         let out = b.run();
         assert_eq!(out[&r], Attribution::Action { action_seq: a, confidence: 0.95, basis: Basis::Sync });
         assert_eq!(out[&r].assertable_action(), Some(a));
     }
 
     #[test]
+    fn dispatch_evidence_wins_whatever_the_clocks_say() {
+        // Two actions in the same millisecond (a field's change event, then the click that blurred it),
+        // and a request stamped slightly BEFORE both. Order evidence still names the right one.
+        let mut b = b();
+        let fill = b.click(1000.0);
+        let click = b.click(1000.0);
+        let r = b.req(999.6, 20.0, "/api/save", Some(click));
+        let out = b.run();
+        assert_eq!(out[&r].assertable_action(), Some(click), "not {fill}");
+    }
+
+    #[test]
+    fn closeness_in_time_alone_is_never_confident_when_two_actions_exist() {
+        let mut b = b();
+        let a = b.click(1000.0);
+        let click_b = b.click(1500.0);
+        let r = b.req(1500.3, 20.0, "/api/x", None); // 0.3 ms after B, but nothing says B issued it
+        let out = b.run();
+        assert_eq!(candidates(&out[&r]), vec![a, click_b]);
+    }
+
+    #[test]
     fn awaited_chain_after_a_single_action_is_confident_and_decays() {
         let mut b = b();
-        let a = b.click(1000.0, 2.0);
-        let r1 = b.req(1001.0, 30.0, "/api/a"); // sync
-        let r2 = b.req(1033.0, 30.0, "/api/b"); // starts 2 ms after r1 ends
-        let r3 = b.req(1065.0, 30.0, "/api/c");
-        let r4 = b.req(1097.0, 30.0, "/api/d");
-        let r5 = b.req(1129.0, 30.0, "/api/e");
-        let late = b.req(3000.0, 30.0, "/api/late"); // no chain: nothing in flight nearby
+        let a = b.click(1000.0);
+        let r1 = b.req(1001.0, 30.0, "/api/a", Some(a));
+        let r2 = b.req(1033.0, 30.0, "/api/b", None); // starts 2 ms after r1 ends
+        let r3 = b.req(1065.0, 30.0, "/api/c", None);
+        let r4 = b.req(1097.0, 30.0, "/api/d", None);
+        let r5 = b.req(1129.0, 30.0, "/api/e", None);
+        let late = b.req(3000.0, 30.0, "/api/late", None); // no chain: nothing in flight nearby
         let out = b.run();
         assert_eq!(out[&r1].assertable_action(), Some(a));
         assert_eq!(out[&r2], Attribution::Action { action_seq: a, confidence: 0.9, basis: Basis::Chain });
@@ -212,18 +223,18 @@ mod tests {
         assert!(out[&late].needs_review());
     }
 
-    /// A26 at unit level. Each click fires one request at once and one 150 ms later.
+    /// A26 at unit level. Each click issues one request during dispatch and one 150 ms later.
     /// Whatever the gap, no request may be attributed with assertable confidence to the wrong click.
     #[test]
     fn rapid_successive_clicks_are_never_confidently_misattributed() {
-        for gap in [20.0, 50.0, 100.0, 250.0, 500.0] {
+        for gap in [0.0, 1.0, 20.0, 50.0, 100.0, 250.0, 500.0] {
             let mut b = b();
-            let a = b.click(1000.0, 2.0);
-            let a_now = b.req(1000.8, 40.0, "/api/x?cause=a");
-            let click_b = b.click(1000.0 + gap, 2.0);
-            let b_now = b.req(1000.0 + gap + 0.8, 40.0, "/api/x?cause=b");
-            let a_late = b.req(1150.0, 40.0, "/api/y?cause=a");
-            let b_late = b.req(1150.0 + gap, 40.0, "/api/y?cause=b");
+            let a = b.click(1000.0);
+            let a_now = b.req(1000.8, 40.0, "/api/x?cause=a", Some(a));
+            let click_b = b.click(1000.0 + gap);
+            let b_now = b.req(1000.0 + gap + 0.8, 40.0, "/api/x?cause=b", Some(click_b));
+            let a_late = b.req(1150.0, 40.0, "/api/y?cause=a", None);
+            let b_late = b.req(1150.0 + gap, 40.0, "/api/y?cause=b", None);
             let out = b.run();
 
             assert_eq!(out[&a_now].assertable_action(), Some(a), "gap {gap}");
@@ -248,10 +259,10 @@ mod tests {
     fn delayed_request_landing_inside_another_actions_chain_stays_ambiguous() {
         // A's timer fires while B's request is in flight. Timing alone would say "B". It must not.
         let mut b = b();
-        let a = b.click(1000.0, 2.0);
-        let click_b = b.click(1250.0, 2.0);
-        let b_now = b.req(1251.0, 100.0, "/api/b");
-        let a_late = b.req(1300.0, 20.0, "/api/a-late");
+        let a = b.click(1000.0);
+        let click_b = b.click(1250.0);
+        let b_now = b.req(1251.0, 100.0, "/api/b", Some(click_b));
+        let a_late = b.req(1300.0, 20.0, "/api/a-late", None);
         let out = b.run();
         assert_eq!(out[&b_now].assertable_action(), Some(click_b));
         assert_eq!(out[&a_late].assertable_action(), None);
@@ -260,32 +271,18 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_dispatch_windows_are_ambiguous() {
-        // Cannot happen on one thread, but clocks are coarse: if two windows both contain the request, do not pick.
+    fn dispatch_evidence_for_an_unknown_action_is_ignored() {
         let mut b = b();
-        let a = b.click(1000.0, 5.0);
-        let click_b = b.click(1004.0, 5.0);
-        let r = b.req(1004.5, 10.0, "/api/x");
-        let out = b.run();
-        assert_eq!(candidates(&out[&r]), vec![a, click_b]);
-    }
-
-    #[test]
-    fn action_without_a_reported_end_gets_only_the_slack_window() {
-        let mut b = b();
-        let seq = b.push(1000.0, Event::Action(Action { action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: String::new(), top_frame: true, task_end_ms: None }));
-        let near = b.req(1001.0, 2.0, "/api/near");
-        let far = b.req(1300.0, 10.0, "/api/far");
-        let out = b.run();
-        assert_eq!(out[&near].assertable_action(), Some(seq));
-        assert_eq!(out[&far], Attribution::Action { action_seq: seq, confidence: 0.5, basis: Basis::Window });
+        let a = b.click(1000.0);
+        let r = b.req(1001.0, 10.0, "/api/x", Some(777)); // id 1777: no such action in the session
+        assert_eq!(b.run()[&r], Attribution::Action { action_seq: a, confidence: 0.5, basis: Basis::Window });
     }
 
     #[test]
     fn polling_is_background_even_in_a_short_recording() {
         let mut b = b();
-        b.click(500.0, 2.0);
-        let pings: Vec<u64> = (0..3).map(|i| b.req(900.0 + 1000.0 * i as f64, 5.0, "/api/ping")).collect();
+        b.click(500.0);
+        let pings: Vec<u64> = (0..3).map(|i| b.req(900.0 + 1000.0 * i as f64, 5.0, "/api/ping", None)).collect();
         let out = b.run();
         assert!(pings.iter().all(|p| out[p] == Attribution::Background));
     }
@@ -293,7 +290,7 @@ mod tests {
     #[test]
     fn a_button_pressed_at_a_steady_pace_is_not_polling() {
         let mut b = b();
-        let reqs: Vec<(u64, u64)> = (0..4).map(|i| { let at = 1000.0 * (i + 1) as f64; (b.click(at, 2.0), b.req(at + 1.0, 5.0, "/api/refresh")) }).collect();
+        let reqs: Vec<(u64, u64)> = (0..4).map(|i| { let at = 1000.0 * (i + 1) as f64; let c = b.click(at); (c, b.req(at + 1.0, 5.0, "/api/refresh", Some(c))) }).collect();
         let out = b.run();
         for (click, req) in reqs {
             assert_eq!(out[&req].assertable_action(), Some(click));
@@ -303,10 +300,10 @@ mod tests {
     #[test]
     fn requests_before_any_action_in_the_document_are_page_load() {
         let mut b = b();
-        let first = b.req(50.0, 10.0, "/api/boot");
-        let link = b.click(1000.0, 1.0);
+        let first = b.req(50.0, 10.0, "/api/boot", None);
+        let link = b.click(1000.0);
         b.nav(1200.0); // the click navigated
-        let second = b.req(1250.0, 10.0, "/api/boot2");
+        let second = b.req(1250.0, 10.0, "/api/boot2", None);
         let out = b.run();
         assert_eq!(out[&first], Attribution::PageLoad);
         assert_eq!(out[&second], Attribution::PageLoad, "an action in the previous document is not a cause (click {link})");
@@ -315,17 +312,17 @@ mod tests {
     #[test]
     fn request_long_after_the_last_action_is_unattributed() {
         let mut b = b();
-        b.click(1000.0, 2.0);
-        let r = b.req(1000.0 + WINDOW_MS + 500.0, 10.0, "/api/late");
+        b.click(1000.0);
+        let r = b.req(1000.0 + WINDOW_MS + 500.0, 10.0, "/api/late", None);
         assert_eq!(b.run()[&r], Attribution::Unattributed);
     }
 
     #[test]
     fn manual_attribution_is_kept() {
         let mut b = b();
-        let a = b.click(1000.0, 2.0);
-        b.click(1100.0, 2.0);
-        let r = b.req(1500.0, 10.0, "/api/x");
+        let a = b.click(1000.0);
+        b.click(1100.0);
+        let r = b.req(1500.0, 10.0, "/api/x", None);
         let manual = Attribution::Action { action_seq: a, confidence: 1.0, basis: Basis::Manual };
         if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
             e.attribution = manual.clone();
@@ -336,8 +333,8 @@ mod tests {
     #[test]
     fn non_api_exchanges_are_left_alone() {
         let mut b = b();
-        b.click(1000.0, 2.0);
-        let r = b.req(1001.0, 10.0, "/app.js");
+        let a = b.click(1000.0);
+        let r = b.req(1001.0, 10.0, "/app.js", Some(a));
         if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
             e.resource_type = "Script".into();
         }
