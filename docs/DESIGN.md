@@ -564,8 +564,9 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | **A14 run 3** (final code) | same soak command | passed with the machine busy (a game running); 72,040 of 72,040 bodies; 77,448 records, 0 unparsable; middle third avg 12.0 MB, last third 12.8 MB; peak 68.2 MB at finalisation; finalisation 11.5 s; 0 copy timeouts |
 | 2026-11-15 | A13 after the rev 3 changes and soak fixes, idle machine | `cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture` | passed; page load +8.8 ms; +0.39 ms per call |
 | 2026-11-15 | **A13 on the final code, busy machine (a game running, CPU 28–45%, baseline 15 ms instead of 10 ms): page load FAILED 4 of 4** | same | page load +11.8 / +15.7 / +14.2 / +14.1 ms; per call +0.68 / +0.83 / +0.71 / +0.65 ms (within budget). Final code not yet measured on an idle machine |
+| 2026-11-15 | **A13 on the final code (`71f1e57`), idle machine (CPU 0–6%, baseline 9.7–9.8 ms), 8 runs: page load passed 7, FAILED 1** | same | page load +10.4 (failed, first run) / +8.6 / +9.2 / +9.9 / +8.8 / +9.2 / +9.2 / +8.8 ms, median +9.2; per call +0.38 to +0.53 ms. Margin under 1 ms: not a robust pass |
 | 2026-11-15 | Full workspace suite on the final code | `cargo test --workspace` | 113 passed, 0 failed, 3 ignored (the two perf tests and one helper) |
 
-**Not yet evidenced** (not done): A13 page load on an idle machine with the final code; A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
+**Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 
 <!-- ledger rows -->

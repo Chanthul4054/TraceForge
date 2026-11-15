@@ -87,8 +87,9 @@ Memory is not perfectly flat: the last third averaged 12.1 MB against 11.4 MB fo
 | Increment 6, 3 runs | Idle | +8.4 / +8.7 / +7.8 ms | +0.34 / +0.33 / +0.31 ms | Passed |
 | After the 30 s limit, streaming handling and soak fixes, 1 run | Idle (baseline 10.2 ms) | +8.8 ms | +0.39 ms | Passed |
 | Final code, 4 runs | **Busy**: a game was running, CPU load 28–45%, baseline 15 ms | +11.8 / +15.7 / +14.2 / +14.1 ms | +0.68 / +0.83 / +0.71 / +0.65 ms | **Failed** (page load) |
+| Final code (`71f1e57`), 8 runs | Idle (CPU 0–6%, baseline 9.7–9.8 ms) | +10.4 / +8.6 / +9.2 / +9.9 / +8.8 / +9.2 / +9.2 / +8.8 ms (median +9.2) | +0.38 to +0.53 ms | **7 passed, 1 failed** (the first run) |
 
-The per-call budget holds in every run. The page-load budget holds only on an idle machine, and the margin there is 1–2 ms. The only change between the last passing run and the final code is how the redactor checks for duplicate secrets, which is not on the page-load path, but the final code has **not** been measured on an idle machine. Treat A13 page load as not yet confirmed for the final commit.
+The per-call budget holds in every run. The page-load budget holds on an idle machine in 7 of 8 runs with a median margin of 0.8 ms, and fails under load. That is a marginal pass, not a robust one: the figure has also drifted up from +7.8–8.7 ms at increment 6, and I have not isolated why (the rev 3 changes add WebSocket and download events; it may also be run-to-run noise).
 
 ## Your additional requirements
 
@@ -114,7 +115,7 @@ The per-call budget holds in every run. The page-load budget holds only on an id
 | A3–A8 | Replay, locators, attribution accuracy on labelled flows, templating | Outstanding | Days 3–4 |
 | A9 | Zero seeded secrets on disk | **Evidenced** for the session file | 0 hits while recording and after. Generated tests and bundles do not exist yet |
 | A10–A12 | Code safety, no sleeps, unsupported-feature flags | Outstanding | Cross-origin-frame warning has no production test |
-| A13 | +10 ms page load, +2 ms per API call | **Per call: evidenced. Page load: evidenced on an idle machine before the last redactor change; failed 4 of 4 on a busy machine** | See "Performance budgets" |
+| A13 | +10 ms page load, +2 ms per API call | **Per call: evidenced. Page load: marginal — 7 of 8 idle runs pass (median +9.2 ms); fails on a busy machine** | See "Performance budgets" |
 | A14 | 30-minute soak | **Evidenced** (2 passing runs after 1 failed run), with one reading to note: memory grows slowly with the number of secrets remembered | See "Soak" |
 | A15–A17 | Analysis speed, UI, local API security | Outstanding | Later days |
 | A18 | Crash safety | **Partial** | Killed recorder leaves a readable, quarantined partial file. "Loses under 100 ms of events" not measured |
@@ -155,7 +156,7 @@ Also true: rules are keyed on English field names; the Chromium profile holds pl
 
 ## Outstanding issues
 
-1. A13 page load must be re-measured on an idle machine with the final code.
+1. A13 page load has under 1 ms of margin on an idle machine and fails under load. Needs either a cheaper interception path or a decision on the budget's conditions.
 2. Quarantined partial files are never deleted or re-sanitised. Day 2 (`tf-store`) owns this.
 3. Unbounded queues between the browser and the writer; no backpressure.
 4. `std::process::Command` inherits all inheritable handles. Worked around with a process-exit check; an explicit handle list is the proper fix.
