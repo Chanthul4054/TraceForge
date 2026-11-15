@@ -21,7 +21,14 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
-    SessionStarted { schema_version: u32, browser: String, target_url: String },
+    SessionStarted {
+        schema_version: u32,
+        browser: String,
+        target_url: String,
+        /// The engine that generated and checked every locator in this session, e.g. `playwright 1.65.1`.
+        #[serde(default)]
+        locator_engine: String,
+    },
     Navigation { url: String },
     Action(Action),
     Exchange(Exchange),
@@ -37,6 +44,9 @@ pub enum WarningCode {
     BodyCopyTimeout,
     /// A WebSocket was opened. Its frames are not recorded and cannot be replayed.
     WebSocketNotRecorded,
+    /// An action has no locator that the engine resolved to exactly the element acted on.
+    /// A generated step for it would be a guess, so there must be none without a human choosing a locator.
+    LocatorUnverified,
     UnsupportedFeature,
 }
 
@@ -62,6 +72,12 @@ pub struct Action {
     pub url: String,
     pub top_frame: bool,
 }
+impl Action {
+    /// The locator a generated step may use: the first verified one. `None` means the step needs a human.
+    pub fn locator(&self) -> Option<&Locator> {
+        self.locators.iter().find(|l| l.verified())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,13 +86,34 @@ pub enum ActionKind {
     Fill,
 }
 
+/// A way to find the element of an action again, generated and checked in the page by Playwright's own
+/// selector engine at the moment of the action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "snake_case")]
-pub enum Locator {
-    TestId { value: String, unique: bool },
-    Role { role: String, name: String, unique: bool },
-    Label { name: String, unique: bool },
-    Css { value: String, unique: bool },
+pub struct Locator {
+    pub kind: LocatorKind,
+    /// Playwright selector, e.g. `internal:role=button[name="Save"i]`.
+    pub selector: String,
+    /// The same as Playwright code, e.g. `getByRole('button', { name: 'Save' })`.
+    pub code: String,
+    /// How many elements the engine resolved the selector to when the action happened.
+    pub matches: u32,
+    /// The single match is the element acted on (or the interactive element containing it).
+    pub hits_target: bool,
+}
+impl Locator {
+    /// Only a verified locator may be used in a generated test.
+    pub fn verified(&self) -> bool {
+        self.matches == 1 && self.hits_target
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocatorKind {
+    /// What Playwright's own recorder would pick: test id, role and name, label, placeholder, text.
+    Preferred,
+    /// Structure only, no user-visible text. Fallback for when the text changes.
+    Css,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,13 +244,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_verified_locator_is_offered_for_generation() {
+        let l = |matches, hits_target| Locator { kind: LocatorKind::Preferred, selector: "s".into(), code: "c".into(), matches, hits_target };
+        let mut a = Action { id: 1, action: ActionKind::Click, locators: vec![l(2, false), l(1, false), l(0, false)], value: None, secret: false, field_name: String::new(), url: String::new(), top_frame: true };
+        assert_eq!(a.locator(), None, "ambiguous, wrong-element and dead locators are never offered");
+        a.locators.push(l(1, true));
+        assert_eq!(a.locator(), Some(&l(1, true)));
+        a.locators.clear();
+        assert_eq!(a.locator(), None);
+    }
+
+    #[test]
     fn every_event_kind_round_trips() {
-        roundtrip(Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "Chrome/157".into(), target_url: "http://a.test".into() });
+        roundtrip(Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "Chrome/157".into(), target_url: "http://a.test".into(), locator_engine: "playwright 1.65.1".into() });
         roundtrip(Event::Navigation { url: "http://a.test/".into() });
         roundtrip(Event::Action(Action {
             action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, id: 4,
-            locators: vec![Locator::Label { name: "Password".into(), unique: true }, Locator::Css { value: "#password".into(), unique: true },
-                           Locator::TestId { value: "pw".into(), unique: false }, Locator::Role { role: "textbox".into(), name: "Password".into(), unique: true }],
+            locators: vec![Locator { kind: LocatorKind::Preferred, selector: "internal:label=\"Password\"i".into(), code: "getByLabel('Password')".into(), matches: 1, hits_target: true },
+                           Locator { kind: LocatorKind::Css, selector: "#password".into(), code: "locator('#password')".into(), matches: 2, hits_target: false }],
         }));
         roundtrip(Event::Warning { code: WarningCode::BodyCopyTimeout, detail: "GET /slow".into() });
         roundtrip(Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: "ws://a.test/ws".into() });

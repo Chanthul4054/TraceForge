@@ -14,6 +14,17 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const RECORDER_JS: &str = include_str!("recorder.js");
+/// The recorder runs in its own JavaScript world: the page cannot see it, call its binding or change what it sees.
+const WORLD: &str = "__tf";
+/// Playwright's own in-page selector engine (see scripts/vendor-playwright-engine.mjs).
+const ENGINE_JS: &str = include_str!("../vendor/playwright-injected.js");
+pub const ENGINE_VERSION: &str = include_str!("../vendor/playwright-injected.version");
+/// Evaluated in the recorder's world when it asks for the engine: builds it and hands it over.
+static ENGINE_INSTALL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let options = json!({"isUnderTest": false, "sdkLanguage": "javascript", "testIdAttributeName": "data-testid", "stableRafCount": 1,
+                         "browserName": "chromium", "shouldPrependErrorPrefix": false, "isUtilityWorld": true, "customEngines": []});
+    format!("(() => {{ const module = {{}};\n{ENGINE_JS}\nglobalThis.__tfEngine(() => new (module.exports.InjectedScript())(globalThis, {options})); }})()")
+});
 const TICK: Duration = Duration::from_millis(50);
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -100,8 +111,8 @@ pub async fn start(opts: Options) -> Result<Handle, StartError> {
         ("Fetch.enable", json!({"patterns": [
             {"urlPattern": "*", "resourceType": "XHR", "requestStage": "Response"},
             {"urlPattern": "*", "resourceType": "Fetch", "requestStage": "Response"}]})),
-        ("Runtime.addBinding", json!({"name": "__tf"})),
-        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS})),
+        ("Runtime.addBinding", json!({"name": "__tf", "executionContextName": WORLD})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS, "worldName": WORLD})),
     ] {
         cdp.call(method, params, s).await?;
     }
@@ -110,7 +121,7 @@ pub async fn start(opts: Options) -> Result<Handle, StartError> {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let _ = out_tx.send(Captured {
         wall_ms: now_ms(),
-        event: Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: version["product"].as_str().unwrap_or("").into(), target_url: opts.url.clone() },
+        event: Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: version["product"].as_str().unwrap_or("").into(), target_url: opts.url.clone(), locator_engine: format!("playwright {}", ENGINE_VERSION.trim()) },
     });
     cdp.call("Page.navigate", json!({"url": opts.url}), s).await?;
 
@@ -139,6 +150,9 @@ struct PageMessage {
     url: String,
     #[serde(default)]
     top: bool,
+    /// Time the page spent generating locators, in ms.
+    #[serde(default)]
+    gen_ms: f64,
 }
 
 /// An action whose dispatch the page has not yet reported as finished.
@@ -158,7 +172,9 @@ impl Actions {
     fn finish(&mut self, clean: bool, net: &mut Network, out: &mut Vec<Captured>) {
         if let Some(p) = self.pending.take() {
             net.end_dispatch(p.action.id, clean);
+            let unverified = p.action.locator().is_none().then(|| Event::Warning { code: WarningCode::LocatorUnverified, detail: format!("action {}", p.action.id) });
             out.push(Captured { wall_ms: p.wall_ms, event: Event::Action(p.action) });
+            out.extend(unverified.map(|event| Captured { wall_ms: p.wall_ms, event }));
         }
     }
     fn finish_if_overdue(&mut self, net: &mut Network, out: &mut Vec<Captured>) {
@@ -166,12 +182,13 @@ impl Actions {
             self.finish(false, net, out);
         }
     }
-    fn on_message(&mut self, payload: &str, net: &mut Network, out: &mut Vec<Captured>) {
+    /// Returns true when the recorder in the page asks for the locator engine.
+    fn on_message(&mut self, payload: &str, net: &mut Network, out: &mut Vec<Captured>) -> bool {
         let msg = match serde_json::from_str::<PageMessage>(payload) {
             Ok(m) if payload.len() <= MAX_PAGE_MESSAGE && m.t.is_finite() => m,
             _ => {
                 net.stats.rejected_page_messages += 1;
-                return;
+                return false;
             }
         };
         match msg.kind.as_str() {
@@ -180,9 +197,11 @@ impl Actions {
                 out.push(Captured { wall_ms: msg.t, event: Event::Navigation { url: msg.url } });
             }
             "doc" => {}
+            "engine" => return true,
             "click" | "fill" => {
                 self.finish(false, net, out);
                 net.stats.actions += 1;
+                if msg.gen_ms.is_finite() { net.stats.locator_ms_max = net.stats.locator_ms_max.max(msg.gen_ms); }
                 self.next_id += 1;
                 let fill = msg.kind == "fill";
                 net.begin_dispatch(self.next_id);
@@ -205,6 +224,7 @@ impl Actions {
             }
             _ => net.stats.rejected_page_messages += 1,
         }
+        false
     }
 }
 
@@ -257,7 +277,13 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
                     last_pong = Instant::now(); // any event proves the browser is alive
                     let (method, p) = (ev["method"].as_str().unwrap_or(""), &ev["params"]);
                     match method {
-                        "Runtime.bindingCalled" if p["name"] == "__tf" => actions.on_message(p["payload"].as_str().unwrap_or(""), &mut net, &mut out),
+                        "Runtime.bindingCalled" if p["name"] == "__tf" => {
+                            if actions.on_message(p["payload"].as_str().unwrap_or(""), &mut net, &mut out) {
+                                // Not awaited: a slow page must not hold the loop. No engine only means unverified locators.
+                                let _ = cdp.notify("Runtime.evaluate", json!({"contextId": p["executionContextId"], "expression": ENGINE_INSTALL.as_str()}), Some(&page));
+                                net.stats.engine_loads += 1;
+                            }
+                        }
                         "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
                             while let Ok(b) = body_rx.try_recv() { net.on_body(b, &mut out); }
                             net.on_navigation(p["frame"]["loaderId"].as_str().unwrap_or(""), &mut out);

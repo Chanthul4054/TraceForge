@@ -94,6 +94,10 @@ pub struct Stats {
     pub copy_timeouts: usize,
     pub actions: usize,
     pub rejected_page_messages: usize,
+    /// Documents that asked for and were sent the locator engine.
+    pub engine_loads: usize,
+    /// Slowest locator generation the page reported, in ms.
+    pub locator_ms_max: f64,
 }
 
 fn tag(v: &impl serde::Serialize, key: &str) -> String {

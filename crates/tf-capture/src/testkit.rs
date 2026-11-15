@@ -153,6 +153,24 @@ impl Page {
         panic!("timed out waiting for: {expr}");
     }
 
+    /// Wait until the recorder in the current top document holds the locator engine (it asks for it after load).
+    pub async fn wait_engine(&self) {
+        for _ in 0..400 {
+            let ready = async {
+                let frame = self.call("Page.getFrameTree", json!({})).await.ok()?["frameTree"]["frame"]["id"].clone();
+                // Same name as the recorder's world: Chrome returns that world, not a new one.
+                let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "__tf"})).await.ok()?;
+                let r = self.call("Runtime.evaluate", json!({"contextId": world["executionContextId"], "expression": "!!(globalThis.__tfEngine && globalThis.__tfEngine.ready)", "returnByValue": true})).await.ok()?;
+                (r["result"]["value"] == true).then_some(())
+            };
+            if ready.await.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the recorder never received the locator engine");
+    }
+
     pub async fn centre_of(&self, selector: &str) -> (f64, f64) {
         let expr = "(()=>{const e=document.querySelector(SEL);if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()".replace("SEL", &serde_json::to_string(selector).unwrap());
         let v = self.eval(&expr).await;

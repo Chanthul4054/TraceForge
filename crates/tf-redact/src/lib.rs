@@ -303,6 +303,14 @@ impl Redactor {
     pub fn action(&mut self, a: &mut Action) {
         a.value = if a.secret { None } else { a.value.take().map(|v| self.text(&v)) };
         a.url = self.url(&a.url);
+        // Locators quote text from the page. If that text is a secret, the locator is redacted and can no
+        // longer find anything, so it is marked unverified: a missing step is reported, a secret is not kept.
+        for l in &mut a.locators {
+            let selector = self.text(&l.selector);
+            if selector != l.selector {
+                (l.selector, l.code, l.matches, l.hits_target) = (selector, self.text(&l.code), 0, false);
+            }
+        }
     }
 
     /// The gate before disk. Hunts every known secret across the whole serialized record,
@@ -425,6 +433,15 @@ mod tests {
         assert!(secrets.iter().all(|s| !out.contains(s.as_str())));
         assert_eq!(out.matches("{{secret:").count(), 3000);
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "scrubbing must not slow down with the number of secrets: {:?}", started.elapsed());
+    }
+    #[test] fn locator_quoting_a_secret_is_redacted_and_unverified() {
+        let mut r = Redactor::new();
+        let loc = |text: &str| Locator { kind: LocatorKind::Preferred, selector: format!("internal:text=\"{text}\"i"), code: format!("getByText('{text}')"), matches: 1, hits_target: true };
+        let mut a = Action { id: 1, action: ActionKind::Click, locators: vec![loc(S), loc("Save")], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true };
+        r.action(&mut a);
+        clean(&serde_json::to_string(&a).unwrap());
+        assert!(!a.locators[0].verified(), "a redacted locator must not be offered for generation");
+        assert_eq!(a.locators[1], loc("Save"), "an ordinary locator is untouched");
     }
     #[test] fn placeholders_are_stable() { let mut r = Redactor::new(); let a = r.header("x-api-key", S); let b = r.body("", &json!({"token": S}).to_string()); assert!(b.contains(&a)); }
     #[test] fn sealed_output_is_valid_json() { let mut r = learned(); let s = r.seal(&json!({"a": S, "b": [S, {"c": S}]})); assert!(serde_json::from_str::<Value>(s.as_str()).is_ok()); clean(s.as_str()); }

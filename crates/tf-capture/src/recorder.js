@@ -1,4 +1,5 @@
-// Injected into every document before page scripts run. Reports through the __tf binding.
+// Injected into every document before page scripts run, in an isolated world the page cannot reach.
+// Reports through the __tf binding, which exists only in that world.
 // shortcut: plain JS embedded as a string; move to a bundled TypeScript package when it grows past one file.
 (() => {
   if (window.__tfRec) return; window.__tfRec = 1;
@@ -10,18 +11,37 @@
   send({ type: 'doc' });
   window.addEventListener('pageshow', e => { if (e.persisted) send({ type: 'doc' }); }); // restored from the back/forward cache
 
-  const uniq = sel => { try { return document.querySelectorAll(sel).length === 1; } catch (e) { return false; } };
-  const text = el => (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+  // Locators come from Playwright's own selector engine, the code a generated test will run. It is large, so it
+  // is not part of this script: after the page has loaded (or at the first sign of input) the recorder process
+  // is asked for it and evaluates it into this world. An action before it arrives gets no locator and is flagged.
+  let pw = null, asked = 0;
+  globalThis.__tfEngine = make => { try { pw = make(); } catch (e) {} globalThis.__tfEngine.ready = !!pw; };
+  const want = () => { if (!asked) { asked = 1; send({ type: 'engine' }); } };
+  if (document.readyState === 'complete') setTimeout(want, 0); else window.addEventListener('load', () => setTimeout(want, 0));
+  for (const t of ['pointerdown', 'keydown', 'focusin']) window.addEventListener(t, want, true);
+
+  // The same elements Playwright retargets a click to.
+  const INTERACTIVE = 'button,select,input,[role=button],[role=checkbox],[role=radio],a,[role=link]';
+  // Each candidate is generated AND resolved by the engine: `matches` is its count, never an estimate.
   const locators = el => {
-    const out = [], tag = el.tagName.toLowerCase(), tid = el.getAttribute('data-testid');
-    if (tid) out.push({ by: 'test_id', value: tid, unique: uniq(`[data-testid="${CSS.escape(tid)}"]`) });
-    const role = el.getAttribute('role') || (tag === 'button' ? 'button' : tag === 'a' && el.hasAttribute('href') ? 'link' : null);
-    const n = text(el);
-    if (role && n) out.push({ by: 'role', role, name: n, unique: [...document.querySelectorAll(tag)].filter(e => text(e) === n).length === 1 });
-    if (el.labels && el.labels.length) { const l = text(el.labels[0]); out.push({ by: 'label', name: l, unique: [...document.querySelectorAll('label')].filter(x => text(x) === l).length === 1 }); }
-    if (el.id) out.push({ by: 'css', value: '#' + CSS.escape(el.id), unique: uniq('#' + CSS.escape(el.id)) });
-    return out;
+    const list = [];
+    if (!pw) return list;
+    let structural = false;
+    for (const [kind, o] of [['preferred', {}], ['css', { omitInternalEngines: true, noText: true }]]) {
+      if (structural) break;
+      try {
+        const r = pw.generateSelector(el, { testIdAttributeName: 'data-testid', ...o });
+        if (list.some(l => l.selector === r.selector)) continue;
+        // Already structure-only: the fallback would repeat the same search (it is the expensive one on large pages).
+        structural = !r.selector.includes('internal:');
+        const hit = r.elements[0];
+        list.push({ kind, selector: r.selector, code: pw.utils.asLocator('javascript', r.selector), matches: r.elements.length,
+                    hits_target: r.elements.length === 1 && (hit === el || (hit.matches(INTERACTIVE) && hit.contains(el))) });
+      } catch (e) {}
+    }
+    return list;
   };
+  const timed = (o, el) => { const t0 = performance.now(); o.locators = locators(el); o.gen_ms = performance.now() - t0; return o; };
   const isText = el => el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !/^(button|submit|checkbox|radio|reset|file|image)$/i.test(el.type));
 
   // An action is reported when its event starts dispatching (capture on window: before any page handler)
@@ -32,15 +52,16 @@
   const end = () => { const id = open; open = 0; if (id) queueMicrotask(() => send({ type: 'end', id })); };
 
   window.addEventListener('click', e => {
-    const el = e.target && e.target.closest && (e.target.closest('button,a,[role],input,select,textarea,[data-testid]') || e.target);
+    const at = (e.composedPath && e.composedPath()[0]) || e.target; // the real element inside an open shadow root
+    const el = at && at.closest && (at.closest('button,a,[role],input,select,textarea,[data-testid]') || at);
     if (!el || !el.tagName || isText(el)) return;
-    begin({ type: 'click', locators: locators(el) });
+    begin(timed({ type: 'click' }, el));
   }, true);
   window.addEventListener('change', e => {
-    const el = e.target; if (!el || !el.tagName || !isText(el)) return;
+    const el = (e.composedPath && e.composedPath()[0]) || e.target; if (!el || !el.tagName || !isText(el)) return;
     // Secret fields: the value never leaves the page.
     const secret = el.type === 'password' || SENS.test(`${el.name} ${el.id} ${el.autocomplete || ''}`);
-    begin({ type: 'fill', locators: locators(el), secret, value: secret ? null : el.value, name: el.name || el.id || '' });
+    begin(timed({ type: 'fill', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el));
   }, true);
   window.addEventListener('click', end, false);
   window.addEventListener('change', end, false);
