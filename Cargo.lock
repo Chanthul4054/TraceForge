@@ -208,6 +208,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tf-codegen"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tf-analyze",
+ "tf-model",
+ "tf-store",
+]
+
+[[package]]
 name = "tf-model"
 version = "0.1.0"
 dependencies = [

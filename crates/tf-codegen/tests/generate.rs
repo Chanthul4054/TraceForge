@@ -1,0 +1,526 @@
+//! The generator, tested through the files it writes. Nothing here runs a browser: whether a generated test
+//! passes is Day 4's question. What is checked is that the files are what the recording supports, that
+//! Playwright's own loader accepts them, and that the generated route helper answers as recorded.
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tf_codegen::*;
+use tf_model::*;
+use tf_store::Session;
+
+const ORIGIN: &str = "http://app.test:3000";
+
+/// A session under construction. `seq` is the record number; an action's id is seq + 1000.
+struct B(Vec<Record>);
+impl B {
+    fn new() -> B {
+        let mut b = B(vec![]);
+        b.push(Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "chrome".into(), target_url: format!("{ORIGIN}/"), locator_engine: "playwright 1.65.1".into() });
+        b.push(Event::Navigation { url: format!("{ORIGIN}/") });
+        b
+    }
+    fn push(&mut self, event: Event) -> u64 {
+        let seq = self.0.len() as u64 + 1;
+        self.0.push(Record { seq, wall_ms: 1_794_000_000_000.0 + seq as f64 * 100.0, event });
+        seq
+    }
+    /// A button named `name`, clicked, with the locator Playwright's engine would verify for it.
+    fn act(&mut self, action: ActionKind, name: &str, value: Option<&str>) -> u64 {
+        let l = role(name);
+        self.raw(action, vec![l], verified(), value)
+    }
+    fn raw(&mut self, action: ActionKind, locators: Vec<Locator>, resolution: Resolution, value: Option<&str>) -> u64 {
+        let id = self.0.len() as u64 + 1001;
+        self.push(Event::Action(Action { id, action, locators, resolution, value: value.map(String::from), url: format!("{ORIGIN}/"), top_frame: true, ..Default::default() }))
+    }
+    fn api(&mut self, method: &str, path: &str, req_body: Option<&str>, res_body: &str, attribution: Attribution) -> u64 {
+        self.push(Event::Exchange(Exchange {
+            request_id: format!("r{}", self.0.len()), resource_type: "Fetch".into(), method: method.into(), url: format!("{ORIGIN}{path}"),
+            req_headers: Headers::from([("accept".into(), "application/json".into())]), req_body: req_body.map(String::from), status: Some(200),
+            res_headers: Headers::from([("content-type".into(), "application/json".into()), ("content-length".into(), "999".into()), ("Content-Encoding".into(), "gzip".into())]),
+            mime: "application/json".into(), res_body: Some(res_body.into()), body: BodyState::Captured, completion: Completion::Finished, attribution, ended_ms: None, issued_by: None,
+        }))
+    }
+    fn exchange(&mut self, seq: u64) -> &mut Exchange {
+        match &mut self.0[seq as usize - 1].event { Event::Exchange(e) => e, _ => panic!() }
+    }
+    fn action(&mut self, seq: u64) -> &mut Action {
+        match &mut self.0[seq as usize - 1].event { Event::Action(a) => a, _ => panic!() }
+    }
+    fn end(mut self) -> Session {
+        self.push(Event::SessionEnded { reason: EndReason::Stopped });
+        Session { id: "s1".into(), records: self.0 }
+    }
+}
+fn role(name: &str) -> Locator {
+    Locator { kind: LocatorKind::Preferred, selector: format!("internal:role=button[name={}i]", serde_json::to_string(name).unwrap()), code: format!("getByRole('button', {{ name: '{name}' }})"), matches: 1, hits_target: true }
+}
+fn verified() -> Resolution {
+    Resolution::Verified { when: ResolvedWhen::BeforeAction, resolve_ms: 1.0, queued_ms: 0.0 }
+}
+fn by(action_seq: u64) -> Attribution {
+    Attribution::Action { action_seq, confidence: 0.95, basis: Basis::Sync }
+}
+fn gen(s: &Session) -> Generation {
+    generate(s, &Options::default())
+}
+fn file<'a>(g: &'a Generation, path: &str) -> &'a str {
+    &g.files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("{path} was not generated")).text
+}
+fn fixtures(g: &Generation) -> Vec<Value> {
+    serde_json::from_str(file(g, "flow.fixtures.json")).unwrap()
+}
+/// The lines of the test body that do something, in order, trimmed.
+fn steps(g: &Generation) -> Vec<String> {
+    file(g, "flow.spec.ts").lines().map(str::trim).filter(|l| l.starts_with("await page.") || l.starts_with("page.locator") || l.starts_with("notGenerated(") || l.starts_with("tf.served(")).map(|l| l.trim_end_matches([',', ';']).to_string()).collect()
+}
+fn click(name: &str) -> String {
+    format!("page.locator({}).click()", js(&role(name).selector))
+}
+
+fn replay_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/replay") // where @playwright/test is installed
+}
+fn write(g: &Generation, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tf-codegen-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in &g.files {
+        std::fs::write(dir.join(f.path), &f.text).unwrap();
+    }
+    dir
+}
+/// Playwright's own loader compiles the spec, the helper and the config and lists the test. No browser starts.
+fn playwright_accepts(g: &Generation, name: &str) {
+    let dir = write(g, name);
+    let out = std::process::Command::new("node").arg(replay_dir().join("node_modules/@playwright/test/cli.js")).args(["test", "--list"])
+        .current_dir(&dir).env("NODE_PATH", replay_dir().join("node_modules")).output().expect("node not found");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("flow.spec.ts") && text.contains("recorded flow") && text.contains("Total: 1 test in 1 file"), "{name}: Playwright did not accept the generated project:\n{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// The generated helper, given these requests in this order, with its generated fixtures.
+fn drive(g: &Generation, name: &str, requests: Value) -> Value {
+    let dir = write(g, name);
+    std::fs::write(dir.join("requests.json"), requests.to_string()).unwrap();
+    let out = std::process::Command::new("node").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/drive-routes.mjs")).arg(&dir).arg(ORIGIN).output().expect("node not found");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn t01_simple_complete_session() {
+    let mut b = B::new();
+    let save = b.act(ActionKind::Click, "Save", None);
+    b.api("POST", "/api/items?x=1", Some(r#"{"name":"a"}"#), r#"{"id":7}"#, by(save));
+    let g = gen(&b.end());
+    assert_eq!((g.status, g.report.coverage, g.report.replay_verified), (Status::Complete, "complete", false));
+    assert_eq!(g.files.iter().map(|f| f.path).collect::<Vec<_>>(), ["flow.spec.ts", "flow.fixtures.json", "traceforge-routes.ts", "playwright.config.ts", "package.json", "traceforge-report.json"]);
+    assert_eq!(steps(&g), [r#"await page.goto("/")"#.to_string(), "tf.served(1)".into(), click("Save")]);
+    let spec = file(&g, "flow.spec.ts");
+    assert!(spec.contains(r#"await test.step("1 click getByRole('button', { name: 'Save' })", async () => {"#) && spec.contains("expect(tf.problems).toEqual([]);") && spec.contains("NOT been run"), "{spec}");
+    assert!(!spec.contains("waitForTimeout") && spec.contains("replayVerified: false") && !spec.contains("replayVerified: true") && !spec.to_lowercase().contains("passing"), "no sleeps, and no claim that it was run");
+    assert!(file(&g, "flow.fixtures.json").contains("\"confidence\": 0.95,"), "numbers are written as recorded");
+    assert_eq!(fixtures(&g), vec![json!({
+        "id": 1, "seq": 4, "method": "POST", "url": "/api/items?x=1", "requestHeaders": {"accept": "application/json"}, "requestBody": "{\"name\":\"a\"}",
+        "response": {"status": 200, "headers": {"content-type": "application/json"}, "body": "{\"id\":7}"}, "abort": null, "unavailable": null,
+        "attribution": {"outcome": "action", "action_seq": 3, "confidence": 0.95, "basis": "sync"}, "step": 1 })]);
+    assert!(file(&g, "playwright.config.ts").contains(r#"process.env.TF_BASE ?? "http://app.test:3000""#));
+    assert_eq!(serde_json::from_str::<Value>(file(&g, "package.json")).unwrap()["devDependencies"]["@playwright/test"], "1.65.1", "the version whose engine checked the locators");
+    let report: Value = serde_json::from_str(file(&g, REPORT)).unwrap();
+    assert_eq!((&report["status"], &report["replay_verified"], &report["session"]["trust"]), (&json!("complete"), &json!(false), &json!("finalized")));
+    assert_eq!(report["generated_actions"], json!([{"step": 1, "seq": 3, "action": "click", "locator": "getByRole('button', { name: 'Save' })", "waits_for": [1], "note": ""}]));
+    playwright_accepts(&g, "t01");
+}
+
+#[test]
+fn t02_every_action_kind_in_recorded_order() {
+    let mut b = B::new();
+    b.act(ActionKind::Fill, "Name", Some("Ada"));
+    b.act(ActionKind::Select, "Colour", Some("g"));
+    b.act(ActionKind::Check, "News", None);
+    b.act(ActionKind::Uncheck, "News", None);
+    b.act(ActionKind::Press, "Name", Some("Enter"));
+    b.act(ActionKind::Click, "Next page", None);
+    b.push(Event::Navigation { url: format!("{ORIGIN}/?page=2#top") }); // the link navigated
+    b.act(ActionKind::Click, "Done", None);
+    let pw = b.act(ActionKind::Fill, "Password", None);
+    b.action(pw).secret = true;
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete);
+    let on = |name: &str, call: &str| format!("await page.locator({}){call}", js(&role(name).selector));
+    assert_eq!(steps(&g), [
+        r#"await page.goto("/")"#.to_string(),
+        on("Name", r#".fill("Ada")"#), on("Colour", r#".selectOption("g")"#), on("News", ".check()"), on("News", ".uncheck()"), on("Name", r#".press("Enter")"#),
+        on("Next page", ".click()"),
+        r#"await page.waitForURL(u => u.pathname + u.search === "/?page=2")"#.to_string(),
+        on("Done", ".click()"),
+        on("Password", r#".fill(process.env.TF_SECRET_STEP_8 ?? "tf-redacted")"#),
+    ]);
+    assert_eq!(g.report.generated_actions.iter().map(|s| (s.step, s.action.as_str())).collect::<Vec<_>>(), [(1, "fill"), (2, "select"), (3, "check"), (4, "uncheck"), (5, "press"), (6, "click"), (7, "click"), (8, "fill")]);
+    assert!(g.report.generated_actions[7].note.contains("never recorded"), "a stand-in value is said to be one");
+    playwright_accepts(&g, "t02");
+}
+
+#[test]
+fn t03_duplicate_labels_use_each_actions_own_verified_locator() {
+    let mut b = B::new();
+    // Two buttons both labelled Delete: the engine verified a different locator for each.
+    let row = |i: u32| Locator { kind: LocatorKind::Preferred, selector: format!("internal:role=row[name=\"Row {i} Delete\"i] >> internal:role=button"), code: format!("getByRole('row', {{ name: 'Row {i} Delete' }}).getByRole('button')"), matches: 1, hits_target: true };
+    b.raw(ActionKind::Click, vec![row(1)], verified(), None);
+    b.raw(ActionKind::Click, vec![row(2)], verified(), None);
+    // The preferred locator matched both; only the structural one was verified. The first VERIFIED one is used.
+    let css = Locator { kind: LocatorKind::Css, selector: "tr:nth-child(3) > td > button".into(), code: "locator('tr:nth-child(3) > td > button')".into(), matches: 1, hits_target: true };
+    b.raw(ActionKind::Click, vec![Locator { matches: 2, ..role("Delete") }, Locator { hits_target: false, ..role("Delete") }, css.clone()], verified(), None);
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete);
+    assert_eq!(steps(&g)[1..], [format!("await page.locator({}).click()", js(&row(1).selector)), format!("await page.locator({}).click()", js(&row(2).selector)), format!("await page.locator({}).click()", js(&css.selector))]);
+    assert!(!file(&g, "flow.spec.ts").contains(&js(&role("Delete").selector)), "the ambiguous locator must not appear as code");
+    playwright_accepts(&g, "t03");
+}
+
+#[test]
+fn t04_unresolved_action_stops_the_test_where_it_happened() {
+    let mut b = B::new();
+    b.act(ActionKind::Click, "One", None);
+    let lost = b.raw(ActionKind::Click, vec![], Resolution::Unresolved { reason: "the page changed before the target could be verified".into() }, None);
+    b.act(ActionKind::Click, "Three", None);
+    let g = gen(&b.end());
+    assert_eq!((g.status, g.report.coverage), (Status::Incomplete, "incomplete"));
+    assert_eq!(steps(&g)[1..], [format!("await {}", click("One")), format!(r#"notGenerated({lost}, "Click has no verified locator: the page changed before the target could be verified")"#), format!("await {}", click("Three"))]);
+    assert_eq!(g.report.blocked_actions, vec![Problem { step: Some(2), seq: lost, what: "click".into(), reason: "Click has no verified locator: the page changed before the target could be verified".into() }]);
+    assert_eq!(g.report.locator_problems, g.report.blocked_actions);
+    assert_eq!(g.report.generated_actions.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 3], "numbering keeps the gap visible");
+    assert!(file(&g, "flow.spec.ts").contains(r#"await test.step("2 NOT GENERATED click", async () => {"#));
+    playwright_accepts(&g, "t04");
+}
+
+#[test]
+fn t05_several_blockers_are_all_reported_and_all_in_the_test() {
+    let mut b = B::new();
+    let unresolved = b.raw(ActionKind::Click, vec![], Resolution::Unresolved { reason: "too many actions were waiting for a locator".into() }, None);
+    let upload = b.push(Event::Warning { code: WarningCode::UnsupportedFeature, detail: "file upload".into() });
+    let pending = b.raw(ActionKind::Fill, vec![role("Name")], Resolution::Pending, Some("x"));
+    let framed = b.act(ActionKind::Click, "In frame", None);
+    b.action(framed).top_frame = false;
+    let escape = b.act(ActionKind::Press, "Name", Some("Escape"));
+    let valueless = b.act(ActionKind::Select, "Colour", None);
+    let ok = b.act(ActionKind::Click, "Save", None);
+    let gone = b.api("GET", "/api/slow", None, "", by(ok));
+    (b.exchange(gone).body, b.exchange(gone).res_body) = (BodyState::Unavailable { reason: "timeout".into() }, None);
+    b.push(Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: "ws://app.test/ws".into() });
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Incomplete);
+    assert_eq!(g.report.blocked_actions.iter().map(|p| p.seq).collect::<Vec<_>>(), [unresolved, pending, framed, escape, valueless]);
+    assert_eq!(g.report.locator_problems.iter().map(|p| p.seq).collect::<Vec<_>>(), [unresolved, pending]);
+    assert_eq!(g.report.unsupported_interactions.iter().map(|p| p.seq).collect::<Vec<_>>(), [upload]);
+    assert_eq!(g.report.unavailable_response_bodies.iter().map(|p| (p.seq, p.reason.as_str())).collect::<Vec<_>>(), [(gone, "body could not be recorded (timeout)")]);
+    assert_eq!(g.report.warnings.iter().map(|w| w.what.as_str()).collect::<Vec<_>>(), ["web_socket_not_recorded"]);
+    assert_eq!(g.report.generated_actions.iter().map(|s| (s.seq, s.waits_for.clone())).collect::<Vec<_>>(), [(ok, vec![])], "a response that is not there is not waited for");
+    let order: Vec<String> = steps(&g)[1..].iter().map(|l| l.split(',').next().unwrap().to_string()).collect();
+    assert_eq!(order, [format!("notGenerated({unresolved}"), format!("notGenerated({upload}"), format!("notGenerated({pending}"), format!("notGenerated({framed}"), format!("notGenerated({escape}"), format!("notGenerated({valueless}"), format!("await {}", click("Save"))]);
+    playwright_accepts(&g, "t05");
+}
+
+#[test]
+fn t06_unsupported_interaction_is_a_failing_step_not_a_gap() {
+    let mut b = B::new();
+    b.act(ActionKind::Click, "Open", None);
+    let multi = b.push(Event::Warning { code: WarningCode::UnsupportedFeature, detail: "multi-select".into() });
+    b.act(ActionKind::Click, "Close", None);
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Incomplete);
+    assert_eq!(steps(&g)[1..], [format!("await {}", click("Open")), format!(r#"notGenerated({multi}, "the recorder saw an interaction it does not record: multi-select")"#), format!("await {}", click("Close"))]);
+    assert_eq!(g.report.unsupported_interactions, vec![Problem { step: Some(2), seq: multi, what: "unsupported interaction".into(), reason: "the recorder saw an interaction it does not record: multi-select".into() }]);
+    assert!(g.report.blocked_actions.is_empty());
+}
+
+#[test]
+fn t07_a_step_waits_only_for_requests_the_recording_gives_it_with_confidence() {
+    let mut b = B::new();
+    let a = b.act(ActionKind::Click, "A", None);
+    let click_b = b.act(ActionKind::Click, "B", None);
+    // Issued during A's dispatch but recorded after B's click: it belongs to A, not to the nearest action.
+    let a_req = b.api("GET", "/api/a", None, "1", by(a));
+    let ambiguous = b.api("GET", "/api/late", None, "2", Attribution::Ambiguous { candidates: vec![Candidate { action_seq: a, score: 0.4 }, Candidate { action_seq: click_b, score: 0.6 }] });
+    let weak = b.api("GET", "/api/weak", None, "3", Attribution::Action { action_seq: click_b, confidence: 0.5, basis: Basis::Window });
+    let orphan = b.api("GET", "/api/orphan", None, "4", Attribution::Unattributed);
+    b.api("GET", "/api/poll", None, "5", Attribution::Background);
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete, "uncertain causes do not remove anything from the test: every call still has its recorded answer");
+    assert_eq!(steps(&g)[1..], ["tf.served(1)".to_string(), click("A"), format!("await {}", click("B"))]);
+    assert_eq!(g.report.fixtures.iter().map(|f| (f.seq, f.step, f.waited_for)).collect::<Vec<_>>(), [(a_req, Some(1), true), (ambiguous, None, false), (weak, Some(2), false), (orphan, None, false), (orphan + 1, None, false)]);
+    assert_eq!(g.report.attribution_review.iter().map(|p| p.seq).collect::<Vec<_>>(), [ambiguous, weak, orphan]);
+    assert!(g.report.attribution_review[0].reason.contains(&format!("[{a}, {click_b}]")), "{}", g.report.attribution_review[0].reason);
+    assert_eq!(fixtures(&g)[1]["attribution"]["outcome"], "ambiguous", "the uncertainty is kept in the fixture, not resolved");
+    assert_eq!(fixtures(&g).len(), 5);
+}
+
+#[test]
+fn t08_repeated_requests_to_one_endpoint_get_their_own_answers_in_order() {
+    let mut b = B::new();
+    let load = b.act(ActionKind::Click, "Load", None);
+    b.api("GET", "/api/items", None, r#"["a"]"#, by(load));
+    let add = b.act(ActionKind::Click, "Add", None);
+    b.api("POST", "/api/items", Some(r#"{"name":"b"}"#), r#"{"id":2}"#, by(add));
+    b.api("GET", "/api/items", None, r#"["a","b"]"#, Attribution::Action { action_seq: add, confidence: 0.9, basis: Basis::Chain });
+    b.api("POST", "/api/items", Some(r#"{"name":"c"}"#), r#"{"id":3}"#, Attribution::Unattributed);
+    let g = gen(&b.end());
+    assert_eq!(steps(&g)[1..], ["tf.served(1)".to_string(), click("Load"), "tf.served(2)".into(), "tf.served(3)".into(), click("Add")]);
+    let get = |body: Option<&str>| json!({"method": if body.is_some() { "POST" } else { "GET" }, "url": format!("{ORIGIN}/api/items"), "body": body});
+    // list, create, list again, list a third time (the last answer repeats), then the two creates told apart by body.
+    let out = drive(&g, "t08", json!([get(None), get(Some(r#"{"name":"b"}"#)), get(None), get(None), get(Some(r#"{"name":"c"}"#)), get(Some(r#"{"name":"zzz"}"#))]));
+    assert_eq!(out["got"].as_array().unwrap().iter().map(|r| r["body"].as_str().unwrap_or("-")).collect::<Vec<_>>(), [r#"["a"]"#, r#"{"id":2}"#, r#"["a","b"]"#, r#"["a","b"]"#, r#"{"id":3}"#, "-"]);
+    assert_eq!(out["got"][5], json!({"abort": "failed"}), "a request that was never recorded is failed, not answered");
+    assert_eq!(out["problems"], json!(["no recorded answer for POST /api/items"]));
+    assert_eq!(out["served"], json!([1, 2, 3, 4]));
+    assert_eq!(out["got"][0]["headers"], json!({"content-type": "application/json"}), "length and encoding of the original transfer are not replayed");
+}
+
+#[test]
+fn t09_matching_is_exact_except_where_the_recording_was_redacted() {
+    let mut b = B::new();
+    let go = b.act(ActionKind::Click, "Go", None);
+    b.api("GET", "/api/user/{{secret:1}}/items?token={{secret:2}}&page=1", None, "first", by(go));
+    b.api("POST", "/api/login", Some(r#"{"user":"ada","password":"{{secret:3}}"}"#), r#"{"token":"{{secret:2}}"}"#, by(go));
+    let other = b.api("GET", "/api/x", None, "cross", Attribution::PageLoad);
+    b.exchange(other).url = "https://cdn.other.test/api/x#frag".into();
+    let failed = b.api("GET", "/api/down", None, "", Attribution::PageLoad);
+    (b.exchange(failed).status, b.exchange(failed).body, b.exchange(failed).res_body, b.exchange(failed).completion) = (None, BodyState::NoResponse, None, Completion::Failed { error: "net::ERR_CONNECTION_REFUSED".into() });
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete);
+    assert_eq!(fixtures(&g)[2]["url"], "https://cdn.other.test/api/x");
+    assert_eq!((&fixtures(&g)[3]["response"], &fixtures(&g)[3]["abort"]), (&Value::Null, &json!("the call failed in the recording (net::ERR_CONNECTION_REFUSED)")));
+    let r = |method: &str, url: &str, body: Option<&str>| json!({"method": method, "url": url, "body": body});
+    let out = drive(&g, "t09", json!([
+        r("GET", &format!("{ORIGIN}/api/user/42/items?token=abc.def&page=1"), None),          // redacted parts may differ
+        r("GET", &format!("{ORIGIN}/api/user/42/items?token=abc&page=2"), None),              // anything else may not
+        r("POST", &format!("{ORIGIN}/api/login"), Some(r#"{"user":"ada","password":"hunter2"}"#)),
+        r("POST", &format!("{ORIGIN}/api/login"), Some(r#"{"user":"bob","password":"hunter2"}"#)),
+        r("GET", "https://cdn.other.test/api/x", None),
+        r("GET", &format!("{ORIGIN}/api/x"), None),                                           // same path, wrong origin
+        r("GET", &format!("{ORIGIN}/api/down"), None),                                        // failed in the recording: fails again
+        json!({"method": "GET", "url": format!("{ORIGIN}/app.js"), "type": "script"}),        // the application itself
+        json!({"method": "GET", "url": "https://tracker.test/t.js", "type": "script"}),       // nothing else leaves
+    ]));
+    let got: Vec<String> = out["got"].as_array().unwrap().iter().map(|r| r["body"].as_str().map(String::from).unwrap_or_else(|| r.to_string())).collect();
+    assert_eq!(got, ["first", r#"{"abort":"failed"}"#, r#"{"token":"{{secret:2}}"}"#, r#"{"abort":"failed"}"#, "cross", r#"{"abort":"failed"}"#, r#"{"abort":"failed"}"#, r#"{"continue":true}"#, r#"{"abort":"blockedbyclient"}"#]);
+    assert_eq!(out["problems"].as_array().unwrap().len(), 3, "{}", out["problems"]);
+    assert_eq!(out["served"], json!([1, 2, 3, 4]), "a call that failed as recorded counts as answered");
+}
+
+#[test]
+fn t10_unavailable_response_body_is_never_replaced_by_an_invented_one() {
+    let mut b = B::new();
+    let go = b.act(ActionKind::Click, "Go", None);
+    let mut seqs = vec![];
+    for (i, state) in [BodyState::Unavailable { reason: "timeout".into() }, BodyState::TooLarge, BodyState::SkippedStreaming, BodyState::SkippedDownload, BodyState::SkippedBinary].into_iter().enumerate() {
+        let seq = b.api("GET", &format!("/api/case{i}"), None, "", by(go));
+        (b.exchange(seq).body, b.exchange(seq).res_body) = (state, None);
+        seqs.push(seq);
+    }
+    let redirect = b.api("GET", "/api/old", None, "", by(go));
+    (b.exchange(redirect).status, b.exchange(redirect).completion, b.exchange(redirect).body, b.exchange(redirect).res_body) = (Some(302), Completion::Redirect, BodyState::NotRecorded, None);
+    let lost = b.api("GET", "/api/lost", None, "", by(go));
+    b.exchange(lost).res_body = None; // says captured, holds nothing
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Incomplete);
+    assert_eq!(g.report.unavailable_response_bodies.iter().map(|p| p.seq).collect::<Vec<_>>(), seqs);
+    assert_eq!(g.report.missing_fixtures.iter().map(|p| p.seq).collect::<Vec<_>>(), [redirect, lost]);
+    for f in fixtures(&g) {
+        assert!(f["response"].is_null() && f["abort"].is_null() && f["unavailable"].as_str().is_some_and(|r| !r.is_empty()), "{f}");
+    }
+    assert_eq!(steps(&g)[1..], [format!("await {}", click("Go"))], "nothing waits for an answer that cannot come");
+    let out = drive(&g, "t10", json!([{"method": "GET", "url": format!("{ORIGIN}/api/case0")}, {"method": "GET", "url": format!("{ORIGIN}/api/old")}]));
+    assert_eq!(out["got"], json!([{"abort": "failed"}, {"abort": "failed"}]));
+    assert_eq!(out["problems"], json!([format!("GET /api/case0 (record {}): the recorded response is not available: body could not be recorded (timeout)", seqs[0]), format!("GET /api/old (record {redirect}): the recorded response is not available: a redirect answered this call; redirects are not replayed")]));
+    assert_eq!(out["served"], json!([]));
+}
+
+fn recovered() -> Session {
+    let mut b = B::new();
+    b.act(ActionKind::Click, "Save", None);
+    b.push(Event::Warning { code: WarningCode::RecoveredSession, detail: "rebuilt from an interrupted recording; review before sharing".into() });
+    b.push(Event::SessionEnded { reason: EndReason::Interrupted });
+    Session { id: "crashed".into(), records: b.0 }
+}
+
+#[test]
+fn t11_recovered_session_is_refused_unless_asked_for_and_then_marked() {
+    let g = gen(&recovered());
+    assert_eq!(g.status, Status::Blocked);
+    assert_eq!(g.files.iter().map(|f| f.path).collect::<Vec<_>>(), [REPORT], "no project from a recovered session by default");
+    assert!(g.report.blocked_reasons.len() == 1 && g.report.blocked_reasons[0].contains("recovered") && g.report.blocked_reasons[0].contains("--allow-recovered"));
+    assert_eq!((g.report.session.trust, g.report.files.clone()), ("recovered", vec![REPORT]));
+    assert_eq!(g.report.generated_actions.len(), 1, "the report still says what the session holds");
+
+    let g = generate(&recovered(), &Options { allow_recovered: true });
+    assert_eq!((g.status, g.report.coverage, g.report.session.trust, g.report.session.end_reason), (Status::Untrusted, "incomplete", "recovered", Some(EndReason::Interrupted)));
+    assert!(file(&g, "flow.spec.ts").contains(r#"trust: "recovered", coverage: "incomplete", replayVerified: false"#));
+    assert!(g.report.warnings.iter().any(|w| w.what == "session end" && w.reason.contains("did not end normally")));
+    let report: Value = serde_json::from_str(file(&g, REPORT)).unwrap();
+    assert_eq!(report["status"], "untrusted");
+}
+
+#[test]
+fn t12_session_with_no_network_traffic() {
+    let mut b = B::new();
+    b.act(ActionKind::Click, "Toggle", None);
+    let g = gen(&b.end());
+    assert_eq!((g.status, file(&g, "flow.fixtures.json")), (Status::Complete, "[]\n"));
+    assert_eq!(steps(&g)[1..], [format!("await {}", click("Toggle"))]);
+    assert_eq!(drive(&g, "t12", json!([{"method": "GET", "url": format!("{ORIGIN}/api/anything")}]))["got"], json!([{"abort": "failed"}]), "with no fixtures, every API call is refused");
+    playwright_accepts(&g, "t12");
+}
+
+#[test]
+fn t13_session_with_no_user_interactions() {
+    let mut b = B::new();
+    b.api("GET", "/api/boot", None, "{}", Attribution::PageLoad);
+    b.push(Event::Navigation { url: format!("{ORIGIN}/home") }); // the page redirected itself
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete);
+    assert_eq!(steps(&g), [r#"await page.goto("/")"#, r#"await page.waitForURL(u => u.pathname + u.search === "/home")"#]);
+    assert!(g.report.generated_actions.is_empty() && g.report.fixtures.len() == 1);
+    playwright_accepts(&g, "t13");
+}
+
+#[test]
+fn t14_same_session_same_bytes() {
+    let build = || {
+        let mut b = B::new();
+        let a = b.act(ActionKind::Click, "A", None);
+        for i in 0..40 {
+            let seq = b.api("GET", &format!("/api/{}", i % 7), None, &format!("{i}"), if i % 3 == 0 { by(a) } else { Attribution::Unattributed });
+            b.exchange(seq).req_headers = (0..9).map(|h| (format!("x-h{}", (h * 7) % 9), format!("{h}"))).collect();
+        }
+        b.raw(ActionKind::Click, vec![], Resolution::Unresolved { reason: "r".into() }, None);
+        b.push(Event::Warning { code: WarningCode::UnsupportedFeature, detail: "file upload".into() });
+        b.end()
+    };
+    let (first, again, rebuilt) = (gen(&build()), gen(&build()), gen(&build().clone()));
+    assert_eq!(first, again);
+    assert_eq!(first.files, rebuilt.files);
+    let all: String = first.files.iter().map(|f| f.text.as_str()).collect();
+    assert!(!all.contains("\r") && !all.contains(&std::env::temp_dir().to_string_lossy().to_string()), "no line-ending or machine-specific content");
+}
+
+#[test]
+fn t15_verified_action_without_a_usable_locator_is_blocked() {
+    let mut b = B::new();
+    let none = b.raw(ActionKind::Click, vec![], verified(), None); // e.g. its locator quoted a secret and was redacted
+    let two = b.raw(ActionKind::Click, vec![Locator { matches: 2, ..role("Save") }], verified(), None);
+    let miss = b.raw(ActionKind::Click, vec![Locator { hits_target: false, ..role("Save") }], verified(), None);
+    let quoted = b.raw(ActionKind::Click, vec![Locator { selector: "internal:text=\"{{secret:4}}\"i".into(), ..role("Save") }], verified(), None);
+    let session = b.end();
+    assert_eq!(tf_analyze::step_blockers(&session.records).iter().map(|x| x.0).collect::<Vec<_>>(), [none, two, miss], "what the analysis reports");
+    let g = gen(&session);
+    assert_eq!(g.status, Status::Incomplete);
+    assert_eq!(g.report.blocked_actions.iter().map(|p| p.seq).collect::<Vec<_>>(), [none, two, miss, quoted]);
+    assert!(g.report.generated_actions.is_empty());
+    assert!(!file(&g, "flow.spec.ts").contains("page.locator("), "no locator is written for any of them");
+}
+
+/// The central promise. Every combination of six kinds of trouble: whatever the analysis reports must be in
+/// the report, must stop the test at its place, and must never be answered or acted on.
+#[test]
+fn no_blocker_is_ever_silently_ignored() {
+    let mut checked = 0;
+    for mask in 0u32..64 {
+        let mut b = B::new();
+        let first = b.act(ActionKind::Click, "First", None);
+        if mask & 1 != 0 { b.raw(ActionKind::Click, vec![], Resolution::Unresolved { reason: "page changed".into() }, None); }
+        if mask & 2 != 0 { b.raw(ActionKind::Fill, vec![role("N")], Resolution::Pending, Some("v")); }
+        if mask & 4 != 0 { b.raw(ActionKind::Click, vec![Locator { matches: 3, ..role("Dup") }], verified(), None); }
+        if mask & 8 != 0 { b.push(Event::Warning { code: WarningCode::UnsupportedFeature, detail: "file upload".into() }); }
+        if mask & 16 != 0 {
+            let seq = b.api("GET", "/api/gone", None, "", by(first));
+            (b.exchange(seq).body, b.exchange(seq).res_body) = (BodyState::Unavailable { reason: "timeout".into() }, None);
+        }
+        if mask & 32 != 0 {
+            let seq = b.api("GET", "/api/stream", None, "", Attribution::PageLoad);
+            (b.exchange(seq).body, b.exchange(seq).res_body) = (BodyState::SkippedStreaming, None);
+        }
+        b.act(ActionKind::Click, "Last", None);
+        let session = b.end();
+        let g = gen(&session);
+        let spec = file(&g, "flow.spec.ts");
+        let steps = tf_analyze::step_blockers(&session.records);
+        let bodies = tf_analyze::replay_blockers(&session.records);
+        assert_eq!(g.status == Status::Complete, steps.is_empty() && bodies.is_empty(), "mask {mask}");
+        for (seq, reason) in &steps {
+            let in_report = g.report.blocked_actions.iter().chain(&g.report.unsupported_interactions).filter(|p| p.seq == *seq).count();
+            assert_eq!(in_report, 1, "mask {mask}: record {seq} ({reason}) is not in the report exactly once");
+            assert_eq!(spec.matches(&format!("    notGenerated({seq}, ")).count(), 1, "mask {mask}: the test does not stop at record {seq}");
+            assert!(!g.report.generated_actions.iter().any(|s| s.seq == *seq), "mask {mask}: record {seq} was generated anyway");
+            checked += 1;
+        }
+        for x in &bodies {
+            assert_eq!(g.report.unavailable_response_bodies.iter().filter(|p| p.seq == x.seq).count(), 1, "mask {mask}");
+            let f = fixtures(&g).into_iter().find(|f| f["seq"] == x.seq).unwrap();
+            assert!(f["response"].is_null() && f["unavailable"].is_string(), "mask {mask}: {f}");
+            assert!(!g.report.generated_actions.iter().any(|s| s.waits_for.contains(&(f["id"].as_u64().unwrap() as usize))), "mask {mask}");
+            checked += 1;
+        }
+        // Every recorded action is accounted for exactly once, in order.
+        let recorded: Vec<u64> = session.records.iter().filter(|r| matches!(r.event, Event::Action(_) | Event::Warning { code: WarningCode::UnsupportedFeature, .. })).map(|r| r.seq).collect();
+        let mut accounted: Vec<u64> = g.report.generated_actions.iter().map(|s| s.seq).chain(g.report.blocked_actions.iter().map(|p| p.seq)).chain(g.report.unsupported_interactions.iter().map(|p| p.seq)).collect();
+        accounted.sort();
+        assert_eq!(accounted, recorded, "mask {mask}");
+    }
+    assert_eq!(checked, 32 * 6, "each of the six kinds, in each of the 32 sessions that contain it");
+}
+
+/// DESIGN.md 5.7 and A10: text from the page or the network becomes a string literal and nothing else.
+#[test]
+fn hostile_recorded_text_stays_inside_string_literals() {
+    let benign = |text: &str| {
+        let mut b = B::new();
+        let l = Locator { kind: LocatorKind::Preferred, selector: format!("internal:text={text}"), code: format!("getByText({text})"), matches: 1, hits_target: true };
+        let a = b.raw(ActionKind::Fill, vec![l], verified(), Some(text));
+        b.api("POST", &format!("/api/x?q={text}"), Some(text), text, by(a));
+        b.raw(ActionKind::Click, vec![], Resolution::Unresolved { reason: text.into() }, None);
+        b.push(Event::Warning { code: WarningCode::UnsupportedFeature, detail: text.into() });
+        b.push(Event::Navigation { url: format!("{ORIGIN}/p?{text}") });
+        let mut s = b.end();
+        s.id = text.into();
+        gen(&s)
+    };
+    let shape = |g: &Generation| file(g, "flow.spec.ts").lines().map(|l| l.split('"').next().unwrap().to_string()).collect::<Vec<_>>();
+    let plain = benign("plain");
+    for (i, hostile) in ["\"); process.exit(1); (\"", "'); process.exit(1); ('", "`${process.exit(1)}`", "\n}); process.exit(1); test('x', async () => {\n", "*/ process.exit(1) /*", "\\\"); process.exit(1); //", "\u{2028}process.exit(1)\u{2029}", "</script><script>alert(1)</script>", "\r\n\t\0\u{7f}"].into_iter().enumerate() {
+        let g = benign(hostile);
+        assert_eq!(shape(&g), shape(&plain), "{hostile:?} changed the structure of the generated code");
+        assert_eq!(file(&g, "flow.spec.ts").lines().count(), file(&plain, "flow.spec.ts").lines().count());
+        assert!(serde_json::from_str::<Value>(file(&g, "flow.fixtures.json")).is_ok() && serde_json::from_str::<Value>(file(&g, REPORT)).is_ok());
+        if i < 5 {
+            playwright_accepts(&g, &format!("hostile{i}"));
+        }
+    }
+}
+
+#[test]
+fn a_session_that_is_not_well_formed_generates_nothing() {
+    let good = || { let mut b = B::new(); let a = b.act(ActionKind::Click, "Save", None); b.api("GET", "/api/x", None, "1", by(a)); b.end() };
+    let cases: Vec<(&str, Box<dyn Fn(&mut Session)>)> = vec![
+        ("does not begin with", Box::new(|s| { s.records.remove(0); })),
+        ("does not end with", Box::new(|s| { s.records.pop(); })),
+        ("schema version", Box::new(|s| if let Event::SessionStarted { schema_version, .. } = &mut s.records[0].event { *schema_version += 1 })),
+        ("not in order", Box::new(|s| s.records.swap(2, 3))),
+        ("start URL", Box::new(|s| if let Event::SessionStarted { target_url, .. } = &mut s.records[0].event { *target_url = "about:blank".into() })),
+        ("which Playwright version", Box::new(|s| if let Event::SessionStarted { locator_engine, .. } = &mut s.records[0].event { *locator_engine = "playwright 1.0'; evil".into() })),
+        ("never analysed", Box::new(|s| if let Event::Exchange(e) = &mut s.records[3].event { e.attribution = Attribution::Unanalyzed })),
+        ("which is not an action", Box::new(|s| if let Event::Exchange(e) = &mut s.records[3].event { e.attribution = by(1) })),
+        ("share an id", Box::new(|s| { let dup = s.records[2].clone(); s.records.insert(3, Record { seq: 3, ..dup }); for (i, r) in s.records.iter_mut().enumerate() { r.seq = i as u64 + 1; } })),
+    ];
+    assert_eq!(gen(&good()).status, Status::Complete);
+    for (expect, damage) in cases {
+        let mut s = good();
+        damage(&mut s);
+        let g = gen(&s);
+        assert_eq!(g.status, Status::Blocked, "{expect}");
+        assert!(g.report.blocked_reasons.iter().any(|r| r.contains(expect)), "{expect}: {:?}", g.report.blocked_reasons);
+        assert_eq!(g.files.len(), 1, "{expect}: only the report is produced");
+    }
+    assert_eq!(gen(&Session { id: "empty".into(), records: vec![] }).status, Status::Blocked);
+}
