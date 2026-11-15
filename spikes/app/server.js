@@ -48,6 +48,7 @@ function api(req, res, u, p, body) {
     const send = () => { res.write(`data: {"n":${n},"sent":${Date.now()}}\n\n`); if (++n < 5) setTimeout(send, 100); else res.end(); };
     return send();
   }
+  if (p === '/api/token') return json(res, 200, { id: require('crypto').randomUUID() }); // a fresh unlabelled random value per call
   if (p === '/api/reflect') return json(res, 200, { youSent: body });
   json(res, 404, { error: 'unknown' });
 }

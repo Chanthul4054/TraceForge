@@ -1,0 +1,91 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+use traceforge::record::{record, RecordOptions};
+
+const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]";
+
+struct Args {
+    url: String,
+    out: PathBuf,
+    headless: bool,
+    duration: Option<Duration>,
+}
+
+// shortcut: hand-rolled parsing for one command; switch to clap when a second command arrives.
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    if args.next().as_deref() != Some("record") {
+        return Err(USAGE.into());
+    }
+    let default_out = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("TraceForge");
+    let (mut url, mut out, mut headless, mut duration) = (None, default_out, false, None);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--headless" => headless = true,
+            "--out" => out = PathBuf::from(args.next().ok_or("--out needs a directory")?),
+            "--duration" => duration = Some(Duration::from_secs_f64(args.next().and_then(|s| s.parse().ok()).filter(|s: &f64| s.is_finite() && *s >= 0.0).ok_or("--duration needs a number of seconds")?)),
+            s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
+            s if url.is_none() => url = Some(s.to_string()),
+            s => return Err(format!("unexpected argument {s}\n{USAGE}")),
+        }
+    }
+    let url = url.ok_or(USAGE)?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!("the URL must start with http:// or https://, got {url}"));
+    }
+    Ok(Args { url, out, headless, duration })
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = match parse(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    // Before anything is spawned: the browser must never outlive this process.
+    if let Err(e) = tf_capture::browser::kill_children_on_exit() {
+        eprintln!("cannot guarantee browser cleanup: {e}");
+        return ExitCode::FAILURE;
+    }
+    let chrome = match tf_capture::browser::chrome_path() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let duration = args.duration;
+    let result = record(RecordOptions { chrome, headless: args.headless, url: args.url.clone(), data_dir: args.out }, |live| async move {
+        println!("recording {} (browser pid {})", args.url, live.browser_pid);
+        println!("session directory: {}", live.session_dir.display());
+        println!("press Ctrl+C or close the browser to stop");
+        match duration {
+            Some(d) => tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = tokio::time::sleep(d) => {} },
+            None => { let _ = tokio::signal::ctrl_c().await; }
+        }
+    })
+    .await;
+    match result {
+        Ok(o) => {
+            if o.stale_profiles_removed > 0 {
+                println!("removed {} browser profile(s) left behind by an interrupted run", o.stale_profiles_removed);
+            }
+            for q in &o.quarantined {
+                println!("quarantined (interrupted before finalisation, not usable): {}", q.display());
+            }
+            println!("stopped: {:?}", o.reason);
+            println!("{} records, {} API exchanges, body states {:?}", o.records, o.stats.api_closed, o.stats.body_states);
+            println!("{} distinct secret values replaced", o.secrets_replaced);
+            println!("session: {}", o.session_file.display());
+            println!("Redaction is best effort. Named secrets and random-looking values were replaced; a secret in plain words inside an unnamed field is not detected. Review the session before sharing it.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("recording failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

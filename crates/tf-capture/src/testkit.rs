@@ -31,6 +31,17 @@ pub fn resume(pid: u32) {
     with_process(pid, NtResumeProcess)
 }
 
+/// (current, peak) working set of this process in MB.
+pub fn memory_mb() -> (f64, f64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+        (m.WorkingSetSize as f64 / 1048576.0, m.PeakWorkingSetSize as f64 / 1048576.0)
+    }
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains(&format!(" {pid} "))

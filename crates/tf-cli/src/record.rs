@@ -1,0 +1,128 @@
+//! `traceforge record`: browser lifecycle + capture + redaction + session file.
+use crate::session::{quarantined, SessionWriter};
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use tf_capture::capture::{self, Options, StartError};
+use tf_capture::cdp::Cdp;
+use tf_capture::network::{Captured, Stats};
+use tf_capture::profile::cleanup_stale;
+use tf_model::*;
+use tf_redact::Redactor;
+
+pub struct RecordOptions {
+    pub chrome: PathBuf,
+    pub headless: bool,
+    pub url: String,
+    /// Holds `sessions/` and `profiles/`.
+    pub data_dir: PathBuf,
+}
+
+/// What the caller gets while the recording runs.
+pub struct Live {
+    pub cdp: Cdp,
+    pub page: String,
+    pub browser_pid: u32,
+    pub session_dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub reason: EndReason,
+    pub session_dir: PathBuf,
+    pub session_file: PathBuf,
+    pub records: usize,
+    pub secrets_replaced: usize,
+    pub stale_profiles_removed: usize,
+    /// Earlier sessions that were interrupted before finalisation.
+    pub quarantined: Vec<PathBuf>,
+    pub stats: Stats,
+}
+
+#[derive(Debug)]
+pub enum RecordError {
+    Start(StartError),
+    Io(std::io::Error),
+}
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecordError::Start(e) => write!(f, "{e}"),
+            RecordError::Io(e) => write!(f, "could not write the session: {e}"),
+        }
+    }
+}
+impl std::error::Error for RecordError {}
+impl From<std::io::Error> for RecordError {
+    fn from(e: std::io::Error) -> Self {
+        RecordError::Io(e)
+    }
+}
+
+fn redact(red: &mut Redactor, event: &mut Event) {
+    match event {
+        Event::Exchange(e) => red.exchange(e),
+        Event::Action(a) => red.action(a),
+        Event::Navigation { url } => *url = red.url(url),
+        Event::SessionStarted { target_url, .. } => *target_url = red.url(target_url),
+        Event::Warning { detail, .. } => *detail = red.text(detail),
+        Event::SessionEnded { .. } => {}
+    }
+}
+
+/// Record until `drive` completes or the browser goes away, then finalise the session.
+/// `drive` is the user (the CLI waits for Ctrl+C) or a test script.
+pub async fn record<F, Fut>(opts: RecordOptions, drive: F) -> Result<Outcome, RecordError>
+where
+    F: FnOnce(Live) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let (profiles, sessions) = (opts.data_dir.join("profiles"), opts.data_dir.join("sessions"));
+    std::fs::create_dir_all(&profiles)?;
+    std::fs::create_dir_all(&sessions)?;
+    // Crash recovery: profiles left by a recorder that died hold real cookies and tokens.
+    let stale_profiles_removed = cleanup_stale(&profiles).len();
+    let earlier = quarantined(&sessions);
+
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let session_dir = sessions.join(format!("{stamp}-{}", std::process::id()));
+    let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles }).await.map_err(RecordError::Start)?;
+    let mut writer = SessionWriter::create(&session_dir)?;
+    let mut redactor = Redactor::new();
+
+    let (_, closed) = tokio::sync::mpsc::unbounded_channel::<Captured>();
+    let mut events = std::mem::replace(&mut handle.events, closed);
+    let drive = drive(Live { cdp: handle.cdp.clone(), page: handle.page.clone(), browser_pid: handle.browser_pid, session_dir: session_dir.clone() });
+    tokio::pin!(drive);
+    let (mut driving, mut seq, mut reason, mut failed) = (true, 0u64, EndReason::BrowserCrashed, None);
+    loop {
+        tokio::select! {
+            c = events.recv() => {
+                let Some(Captured { wall_ms, mut event }) = c else { break };
+                if let Event::SessionEnded { reason: r } = &event {
+                    reason = *r;
+                }
+                seq += 1;
+                redact(&mut redactor, &mut event);
+                // Redacted before the first byte reaches disk; `append` accepts nothing else.
+                let sealed = redactor.seal(&Record { seq, wall_ms, event });
+                if let Err(e) = writer.append(&sealed) {
+                    // Disk full or gone: stop the browser, keep what is written (it stays quarantined).
+                    failed.get_or_insert(e);
+                    handle.stop();
+                }
+            }
+            _ = &mut drive, if driving => {
+                driving = false;
+                handle.stop();
+            }
+        }
+    }
+    let stats = handle.finished().await; // browser gone, profile deleted
+    if let Some(e) = failed {
+        return Err(RecordError::Io(e));
+    }
+    let records = writer.records;
+    let session_file = writer.finalize(&mut redactor)?;
+    Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, stats })
+}
