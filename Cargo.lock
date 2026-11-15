@@ -203,6 +203,7 @@ dependencies = [
  "tf-capture",
  "tf-model",
  "tf-redact",
+ "tf-store",
  "tokio",
 ]
 
@@ -224,6 +225,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tf-model",
+]
+
+[[package]]
+name = "tf-store"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tf-analyze",
+ "tf-model",
+ "tf-redact",
 ]
 
 [[package]]

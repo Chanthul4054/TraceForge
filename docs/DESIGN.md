@@ -138,7 +138,7 @@ Each unsupported thing must be **detected and flagged on the timeline**. Silentl
 | D2 | DOM event capture | Recorder script injected with `Page.addScriptToEvaluateOnNewDocument`, reporting through `Runtime.addBinding` | Page-to-daemon HTTP/WebSocket: blocked by the app's CSP and visible to the app. |
 | D3 | CDP transport *(rev 2)* | `--remote-debugging-pipe` with inherited handles. Validated on Windows. No TCP port and no fallback | Any debugging port: another local process could drive the browser. |
 | D4 | Product shape | **One binary**: CLI + local HTTP server with the React UI embedded | Tauri desktop app: adds packaging, signing and webview quirks to a 7-day plan. A Tauri shell can wrap the same server later with no core change. |
-| D5 | Storage | **SQLite** (WAL) for the event log and projections + **content-addressed blob files** (BLAKE3, zstd) for bodies | Bodies inside SQLite: large rows, slow vacuum. Flat JSON files: no queries. A server database: not local-first. |
+| D5 | Storage | *(rev 4)* Days 2–4: **append-only session files** behind `trait SessionStore` (§5.4a). Day 5, when the UI needs to list, query and edit sessions: **SQLite** (WAL) for the event log and projections + **content-addressed blob files** (BLAKE3, zstd) for bodies | Bodies inside SQLite: large rows, slow vacuum. Flat JSON files: no queries. A server database: not local-first. |
 | D6 | Source of truth | **Append-only event log.** Actions, exchanges and endpoints are projections, rebuilt by a versioned analyser | Storing only derived data: every analyser improvement would need re-recording. |
 | D7 | Redaction timing | **Before the first disk write**, in the capture pipeline | Redact on export: secrets sit on disk, and one forgotten code path leaks them. |
 | D8 | Fixture replay | Generated `page.route` handlers driven by our fixture file | `routeFromHAR`: strict body matching, no templating, no sequencing. HAR export still offered for interop. |
@@ -182,7 +182,7 @@ Everything shares `tf-model`. Dependencies point one way: `model ← redact ← 
 | `tf-model` | All data types, schema version, serde | `Session`, `Event`, `Action`, `Exchange`, `Endpoint`, `Locator`, `Fixture`. No logic beyond validation. |
 | `tf-redact` | Rule engine: header, cookie, query, JSON-key and pattern rules | `Redactor::apply(&mut RawExchange) -> RedactionReport`. Pure. Replaces values with stable placeholders (`{{secret:authorization#1}}`) so equal secrets stay equal. |
 | `tf-capture` | Browser launch, CDP session, event normalisation, body fetching, backpressure | `trait CaptureSource { fn events(self) -> impl Stream<Item = RawEvent> }`. CDP is the first implementation; extension and HAR import are later ones. |
-| `tf-store` | SQLite schema and migrations, blob store, bundle export/import | `trait SessionStore`. Local implementation now; a remote one is the commercial sync seam. |
+| `tf-store` | *(rev 4)* `trait SessionStore` and `SessionSink`, the `Session` value consumers read, the file backend, and the contract test every backend must pass. SQLite backend, blob store and bundle export/import from Day 5 | `trait SessionStore`. Local implementation now; a remote one is the commercial sync seam. |
 | `tf-analyze` | Attribution, noise classification, URL templating, volatile-field detection, explicit attribution outcomes | Pure. Versioned: `ANALYZER_VERSION` is stored with projections. |
 | `tf-codegen` | `trait Generator { fn generate(&AnalyzedSession, &Options) -> Vec<OutputFile> }` | Modules: `playwright`, `fixtures`. All string escaping goes through one audited function. |
 | `tf-verify` | Temp project scaffolding, Playwright subprocess, JSON report parsing, mapping failures back to steps | Timeouts and process-tree kill. |
@@ -209,6 +209,27 @@ CDP events ─► normaliser ─► bounded channel (10k) ─► redactor ─►
 - Hung browser *(rev 2)*: every CDP call has a timeout. If the browser stops answering for 10 s the session is ended as `browser_unresponsive`, the browser is killed, and everything already written stays valid.
 - Timestamps: CDP monotonic time for ordering, wall clock once per session for display.
 - Backpressure: if the channel fills, body fetching is dropped first (flagged per exchange), events never.
+
+### 5.4a Storage interface and the path to SQLite *(rev 4)*
+
+Implemented in `crates/tf-store`. Three rules, enforced by `tf_store::contract::check`:
+
+1. **The unit of storage is a sealed record**: the JSON text of one `Record` after redaction (`Redacted`). A backend stores and returns that text. It never serialises a record and never sees an unredacted one, so the session format is the same whatever the backend.
+2. **A session is usable only once finalised.** Before that it is quarantined and `load` refuses it. `recover` produces a usable session flagged `recovered_session`; `discard` deletes it.
+3. **Consumers read a `Session`** (id and records in order) from `SessionStore::load`. The generator, verifier and UI never open files or tables.
+
+| Operation | File backend (now) | SQLite backend (Day 5) |
+|---|---|---|
+| `create` / `append` | `session.partial.ndjson`, one write per record | `INSERT INTO records(session_id, seq, json)`; session row in state `partial` |
+| `rescrub_if_due` | Rewrite the partial file, atomic rename | `UPDATE records SET json = ...` for rows that contain the secret, one transaction |
+| `finalize` | Two streaming passes, then atomic rename to `session.ndjson` | One transaction: update rows, set state `final` |
+| Quarantine | Partial file without a final file | State `partial` |
+| `recover` / `discard` | Rebuild and rename / delete the recorder's files | Same steps in a transaction / `DELETE` |
+| `load` | Read the final file | `SELECT json ... ORDER BY seq` |
+
+Migration steps on Day 5, in order: implement `SessionStore` for the SQLite backend; run `contract::check` against it (same function, no changes); import each finalised file session through `load` → `create`/`append`/`finalize`; switch the one line in `record` that constructs the store; keep the file backend as the export format. Bodies move to blob files only if measurements on Day 5 call for it.
+
+What was deliberately not built: no generic query layer, no async trait, no connection pooling, no schema versioning beyond `SCHEMA_VERSION` in the first record. They are added with the backend that needs them.
 
 ### 5.5 In-page recorder (TypeScript)
 
@@ -401,10 +422,10 @@ Each increment is built and tested on its own. An increment is not done until it
 | Day | Deliverable | Exit test |
 |---|---|---|
 | 1 | *(rev 2)* The six increments in §7.1a: `tf-model`, `tf-redact`, `tf-capture`, CLI `record` | Every API request the test server received is recorded; A9, A13, A21–A24 measured |
-| 2 | `recorder/` script with locator candidates; `tf-store` (SQLite, blobs, migrations, quarantine of unfinalised sessions) | Killing the recorder mid-recording leaves a readable, quarantined session; A25 |
+| 2 | *(rev 4)* Locators through the Playwright engine; select, checkbox, radio, Enter, link actions; quarantine recovery and deletion; bounded queues with backpressure; `tf-store` interface over the append-only files (SQLite moved to Day 5) | Every recorded locator resolves in real Playwright; killed recorder is recoverable; nothing lost under full queues; A25 |
 | 3 | `tf-analyze`: attribution with explicit ambiguity, noise classes, URL templating, volatile fields, captures, fixture keys | A7 on hand-labelled flows; A26 rapid-click tests: zero wrong confident attributions; property tests green |
 | 4 | `tf-codegen` (Playwright + fixtures + route helper), `tf-verify`, CLI `generate`/`verify` | 5 reference flows each pass 5/5 in mock mode from the CLI, no hand edits |
-| 5 | `tf-server` (REST, WS, auth), React shell, `RecordBar`, `Timeline`, `ExchangeInspector` | Record and inspect a session entirely from the UI; 10k-event session scrolls smoothly |
+| 5 | *(rev 4)* SQLite backend for `tf-store` (must pass `contract::check`, then import existing sessions); `tf-server` (REST, WS, auth), React shell, `RecordBar`, `Timeline`, `ExchangeInspector` | Record and inspect a session entirely from the UI; 10k-event session scrolls smoothly |
 | 6 | Editing (`ActionEditor`, re-assign, `AssertionPicker`), `OutputPanel` + `VerifyReport`, `RedactionReport`, bundle export/import | Edit → regenerate → verify loop works; exported bundle imports on a second machine |
 | 7 | Hardening: acceptance suite, 30-minute soak (A14), final A13 verification, **isolated `Network.streamResourceContent` investigation (§7.2a)**, unsupported-feature flags, Windows binary, README | All §8 criteria measured and recorded, pass or fail |
 
@@ -627,6 +648,10 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | **Sustained high volume**, 2-minute pilot on the bounded pipeline (the 30-minute run is recorded with the Day 2 report) | `TF_SOAK_SECS=120 cargo test -p tf-cli --release --test perf soak -- --ignored --nocapture` | passed; 4,840 of 4,840 bodies; 10.6 to 11.4 MB while recording |
 | 2026-11-15 | A13 budgets after increment 4 (monitoring) | `cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture` | 3 idle invocations: page load +9.5 / +9.0 / +9.2 ms; per call +0.44 / +0.42 / +0.43 ms. A13 remains OPEN |
 | 2026-11-15 | Full workspace suite after increment 4 | `cargo test --workspace` | 136 passed, 0 failed |
+
+| 2026-11-15 | **Storage interface** (`tf-store`): the file backend passes the storage contract: quarantine until finalised, records returned in order and attributed, late-named secret scrubbed while recording and at finalisation, recover (flagged), discard, ids that are not plain names refused | `cargo test -p tf-store contract` | passed |
+| 2026-11-15 | Session file tests after the move into `tf-store`; the recorder now reaches storage through `SessionStore` | `cargo test -p tf-store` and `cargo test -p tf-cli` | 9 passed; 6 passed |
+| 2026-11-15 | Full workspace suite after the storage step | `cargo test --workspace` | 137 passed, 0 failed |
 
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 

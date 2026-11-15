@@ -1,5 +1,5 @@
 //! `traceforge record`: browser lifecycle + capture + redaction + session file.
-use crate::session::{quarantined, SessionWriter};
+use crate::session::{FileStore, SessionStore};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -80,12 +80,15 @@ where
     std::fs::create_dir_all(&sessions)?;
     // Crash recovery: profiles left by a recorder that died hold real cookies and tokens.
     let stale_profiles_removed = cleanup_stale(&profiles).len();
-    let earlier = quarantined(&sessions);
+    // The recorder talks to storage through `SessionStore` only: swapping the backend changes this one line.
+    let store = FileStore::new(&sessions);
+    let earlier: Vec<PathBuf> = store.quarantined().iter().map(|id| sessions.join(id)).collect();
 
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let session_dir = sessions.join(format!("{stamp}-{}", std::process::id()));
     let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles, limits: opts.limits }).await.map_err(RecordError::Start)?;
-    let mut writer = SessionWriter::create(&session_dir)?;
+    let id = session_dir.file_name().expect("session directory has a name").to_string_lossy().into_owned();
+    let mut writer = store.create(&id).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut redactor = Redactor::new();
 
     let (_, closed) = tokio::sync::mpsc::channel::<Captured>(1);
@@ -134,7 +137,7 @@ where
     if let Some(e) = failed {
         return Err(RecordError::Io(e));
     }
-    let records = writer.records;
-    let session_file = writer.finalize(&mut redactor)?;
+    writer.finalize(&mut redactor)?;
+    let (records, session_file) = (seq as usize, session_dir.join(crate::session::FINAL));
     Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, replay_blockers, websockets, stats })
 }

@@ -1,4 +1,4 @@
-//! Session files on disk (Day 1 format: NDJSON; SQLite arrives with tf-store).
+//! The file backend: one directory per session, one sealed record per line.
 //!
 //! While recording, records go to `session.partial.ndjson`. They are already redacted when written.
 //! `session.ndjson` appears only after finalisation: attribution, then a second redaction pass with every
@@ -6,12 +6,12 @@
 //! `load_session` refuses it, so nothing downstream can use or export it by accident. `recover` rebuilds a
 //! usable (and flagged) session from it; `discard` deletes it.
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tf_model::*;
+use crate::{Session, SessionError, SessionSink, SessionStore};
 use tf_redact::{Redacted, Redactor};
 
 pub const PARTIAL: &str = "session.partial.ndjson";
@@ -204,29 +204,6 @@ pub fn discard(dir: &Path) -> Result<(), SessionError> {
     Ok(())
 }
 
-#[derive(Debug)]
-pub enum SessionError {
-    /// The recording was interrupted before its final redaction pass. Not usable, not exportable.
-    Quarantined(PathBuf),
-    NotASession(PathBuf),
-    /// `recover` and `discard` act on interrupted recordings only.
-    NotQuarantined(PathBuf),
-    Io(io::Error),
-    Corrupt { line: usize },
-}
-impl fmt::Display for SessionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SessionError::Quarantined(p) => write!(f, "{} was interrupted before it was finalised; it is quarantined and cannot be used or exported", p.display()),
-            SessionError::NotASession(p) => write!(f, "{} is not a session directory", p.display()),
-            SessionError::NotQuarantined(p) => write!(f, "{} is not an interrupted recording", p.display()),
-            SessionError::Io(e) => write!(f, "{e}"),
-            SessionError::Corrupt { line } => write!(f, "session file is corrupt at line {line}"),
-        }
-    }
-}
-impl std::error::Error for SessionError {}
-
 /// Read a finalised session. Everything that consumes a session (generation, export) must come through here.
 pub fn load_session(dir: &Path) -> Result<Vec<Record>, SessionError> {
     let file = match File::open(dir.join(FINAL)) {
@@ -246,9 +223,66 @@ pub fn quarantined(root: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| is_quarantined(d)).collect()
 }
 
+/// The file backend as a `SessionStore`: `root` holds one directory per session, named by its id.
+pub struct FileStore {
+    root: PathBuf,
+}
+impl FileStore {
+    pub fn new(root: impl Into<PathBuf>) -> FileStore {
+        FileStore { root: root.into() }
+    }
+    /// The id becomes a directory name, so it must be one: no separators, no drive, not `.` or `..`.
+    fn dir(&self, id: &str) -> Result<PathBuf, SessionError> {
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':']) {
+            return Err(SessionError::BadId(id.to_string()));
+        }
+        Ok(self.root.join(id))
+    }
+    pub fn path(&self, id: &str) -> Result<PathBuf, SessionError> {
+        self.dir(id)
+    }
+}
+impl SessionSink for SessionWriter {
+    fn append(&mut self, record: &Redacted) -> io::Result<()> {
+        SessionWriter::append(self, record)
+    }
+    fn rescrub_if_due(&mut self, redactor: &mut Redactor) -> bool {
+        SessionWriter::rescrub_if_due(self, redactor)
+    }
+    fn finalize(self, redactor: &mut Redactor) -> io::Result<()> {
+        SessionWriter::finalize(self, redactor).map(|_| ())
+    }
+}
+impl SessionStore for FileStore {
+    type Sink = SessionWriter;
+    fn create(&self, id: &str) -> Result<SessionWriter, SessionError> {
+        SessionWriter::create(&self.dir(id)?).map_err(SessionError::Io)
+    }
+    fn load(&self, id: &str) -> Result<Session, SessionError> {
+        Ok(Session { id: id.to_string(), records: load_session(&self.dir(id)?)? })
+    }
+    fn quarantined(&self) -> Vec<String> {
+        let mut ids: Vec<String> = quarantined(&self.root).iter().filter_map(|d| Some(d.file_name()?.to_string_lossy().into_owned())).collect();
+        ids.sort();
+        ids
+    }
+    fn recover(&self, id: &str) -> Result<(), SessionError> {
+        recover(&self.dir(id)?).map(|_| ())
+    }
+    fn discard(&self, id: &str) -> Result<(), SessionError> {
+        discard(&self.dir(id)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_store_meets_the_storage_contract() {
+        let root = dir("contract");
+        crate::contract::check(&FileStore::new(&root));
+    }
 
     fn dir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join("tf-session-tests").join(format!("{name}-{}", std::process::id()));
