@@ -125,8 +125,18 @@ pub struct Stats {
     /// Body copies that had to wait for room in the body budget, and those that never got it.
     pub body_budget_waits: usize,
     pub bodies_overloaded: usize,
-    /// Slowest locator generation the page reported, in ms.
+    /// Actions whose locator was verified before the action, after it, and not at all.
+    pub locators_before: usize,
+    pub locators_after: usize,
+    pub locators_unresolved: usize,
+    /// Slowest locator resolution (engine time on the page's thread) and longest wait in the resolver's queue, in ms.
     pub locator_ms_max: f64,
+    pub locator_queue_ms_max: f64,
+    /// Slowest recorder event handler: the one that captures an action, and the ones that only note intent. In ms.
+    pub capture_ms_max: f64,
+    pub intent_ms_max: f64,
+    /// Longest wait of an input event for the page's thread before the recorder's handler ran, in ms.
+    pub input_delay_ms_max: f64,
 }
 
 fn tag(v: &impl serde::Serialize, key: &str) -> String {

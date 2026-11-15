@@ -55,35 +55,41 @@ async fn each_action_kind_is_recorded_once_in_order_with_its_dispatch_evidence()
 
     // 1. Select by keyboard, the way Chrome on Windows changes a closed select.
     p.eval("document.getElementById('colour').focus(); 1").await;
+    p.settle().await;
     key(p, "ArrowDown", 40, None).await;
     requests_done(p, 1).await;
     // 2. Checkbox through its label text, then directly: check, then uncheck.
-    p.click("#news-text").await;
+    p.click_like_a_user("#news-text").await;
     requests_done(p, 3).await;
-    p.click("#news").await;
+    p.click_like_a_user("#news").await;
     requests_done(p, 5).await;
     // 3. Radio through a separate label.
-    p.click("#plan-b-label").await;
+    p.click_like_a_user("#plan-b-label").await;
     requests_done(p, 6).await;
     // 4. Type and press Enter in a form with a submit button (the browser clicks that button itself).
     p.type_into("#q", "shoes").await;
+    p.settle().await;
     key(p, "Enter", 13, Some("\r")).await;
     requests_done(p, 7).await;
     // 5. The same form submitted with a click on its button.
-    p.click("#go").await;
+    p.click_like_a_user("#go").await;
     requests_done(p, 8).await;
     // 6. Enter in a form with no button.
     p.type_into("#solo", "milk").await;
+    p.settle().await;
     key(p, "Enter", 13, Some("\r")).await;
     requests_done(p, 9).await;
 
     let (log, stats) = s.end().await;
     assert_eq!(stats.rejected_page_messages, 0);
+    common::assert_handlers_within_budget(&common::settled(&log), &stats);
+    let merged = common::settled(&log);
     let mut recs = records(log);
     tf_analyze::attribute(&mut recs);
-    let actions: Vec<(u64, &Action)> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some((r.seq, a)), _ => None }).collect();
+    // Each action with its locator result, as finalisation leaves it.
+    let actions: Vec<(u64, &Action)> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some((r.seq, merged.iter().find(|m| m.id == a.id).unwrap())), _ => None }).collect();
     for (seq, a) in &actions {
-        println!("seq {seq:>2}  {:<8} {:<8} {}", format!("{:?}", a.action), a.value.as_deref().unwrap_or("-"), a.locator().map_or("(no verified locator)", |l| l.code.as_str()));
+        println!("seq {seq:>2}  {:<8} {:<8} {:<48} {:?}", format!("{:?}", a.action), a.value.as_deref().unwrap_or("-"), a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution);
     }
     use ActionKind::*;
     let got: Vec<(ActionKind, Option<&str>, &str)> = actions.iter().map(|(_, a)| (a.action, a.value.as_deref(), a.locator().expect("verified locator").code.as_str())).collect();
@@ -117,7 +123,7 @@ async fn link_navigation_is_one_click_followed_by_the_navigation() {
     let s = Session::start("actions-link", &server).await;
     install(&s.page, r#"<a id="next" href="/?page=2">Next page</a>"#, "").await;
     s.page.eval("window.__old = 1").await;
-    s.page.click("#next").await;
+    s.page.click_like_a_user("#next").await;
     s.page.wait_for("!window.__old && document.readyState==='complete' && location.search==='?page=2'").await;
     let (log, _) = s.end().await;
     let flow: Vec<String> = log.iter().filter_map(|c| match &c.event {

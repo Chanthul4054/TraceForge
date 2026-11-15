@@ -16,7 +16,7 @@ fn exchange(url: &str, body: &str, issued_by: Option<u64>) -> Event {
 
 /// A short recording: a click, a comment holding a secret nothing names yet, then the login that names it.
 fn record(sink: &mut impl SessionSink, red: &mut Redactor) {
-    let click = Event::Action(Action { id: 1, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true });
+    let click = Event::Action(Action { id: 1, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true, ..Default::default() });
     let events = [
         (0.0, Event::Navigation { url: "http://a.test/".into() }),
         (1000.0, click),

@@ -180,7 +180,7 @@ mod tests {
         /// Returns the record seq. The action id is seq + 1000, so tests cannot confuse the two.
         fn click(&mut self, at: f64) -> u64 {
             let id = self.0.len() as u64 + 1001;
-            self.push(at, Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true }))
+            self.push(at, Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true, ..Default::default() }))
         }
         /// `by`: seq of the action that was dispatching when the browser reported this request, if any.
         fn req(&mut self, at: f64, took: f64, path: &str, by: Option<u64>) -> u64 {

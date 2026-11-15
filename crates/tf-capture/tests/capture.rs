@@ -18,7 +18,8 @@ fn cause(url: &str) -> Option<&str> {
     url.split(['?', '&']).find_map(|kv| kv.strip_prefix("cause="))
 }
 fn test_id(a: &Action) -> Option<&str> {
-    a.locator()?.code.strip_prefix("getByTestId('")?.strip_suffix("')")
+    // From the evidence captured in the handler: present whether or not a locator could be verified.
+    a.target.as_ref()?.attrs.get("data-testid").map(String::as_str)
 }
 
 /// Regression 1 of 3 for the 66% failure: Chrome sends no `loadingFinished` for a fetch whose body the page

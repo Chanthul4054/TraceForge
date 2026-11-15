@@ -108,7 +108,7 @@ Security review: backpressure means a slow disk slows the recorded application (
 |---|---|---|---|
 | Page load, warmed, idle machine, after increment 4 | +10 ms | +9.5 / +9.0 / +9.2 ms (3 invocations) | Within budget, margin under 1 ms. **Not accepted**: needs 10 consecutive valid idle invocations |
 | Per API call | +2 ms | +0.42 to +0.44 ms | Within budget |
-| **Per action handler** | < 2 ms | Small pages up to 5.5 ms; look-alike rows: 50 rows 10.2 ms, 300 rows 35.2 ms, 3,000 rows 369 ms | **Failed** |
+| Per action handler, as first built (locators generated inside the click) | < 2 ms | Small pages up to 5.5 ms; look-alike rows: 50 rows 10.2 ms, 300 rows 35.2 ms, 3,000 rows 369 ms | **Failed.** Replaced by A29 and A30; see "Capture separated from locator resolution" |
 
 The action-handler figure is the cost of Playwright's generator running inside the click. It is what makes locators trustworthy, and it is why the clause fails. See "Decisions needed".
 
@@ -116,9 +116,46 @@ No architecture change was made to move these numbers. The baseline tag is untou
 
 ## Decisions needed
 
-1. **Locator cost inside the click (A13 clause, failed).** Options: (a) accept and change the clause to a measured limit for ordinary pages, with a warning in the session when a locator took over 50 ms; (b) generate on pointer-down, which moves the cost before the click but does not remove it; (c) return to my own approximations, which are fast and were the reason for this increment. I recommend (a). I have not changed the clause.
+1. *(Decided: capture and resolution were separated; see the section below.)* ~~Locator cost inside the click (A13 clause, failed).~~ Options at the time: (a) accept and change the clause to a measured limit for ordinary pages, with a warning in the session when a locator took over 50 ms; (b) generate on pointer-down, which moves the cost before the click but does not remove it; (c) return to my own approximations, which are fast and were the reason for this increment. I recommend (a). I have not changed the clause.
 2. **Recovered sessions.** I recommend that export refuses a `recovered_session` unless the user confirms. Not built (export is Day 6).
 3. **Backpressure limit.** A stuck disk now stalls each response for up to 30 s before its body is given up. If that is too long for an interactive recording, the wait for room can get its own shorter limit.
+
+## Capture separated from locator resolution (acceptance decision, rev 5)
+
+Commit: the one after `644ecad`. Full suite: 144 passed.
+
+**What changed.** The event handler no longer calls the locator engine. It records the action, the element, DOM evidence of the element (tag, key attributes, up to 80 characters of text, position path) and its place in the event order, then returns. Playwright's engine runs in a task of its own:
+
+- **before the action**, when the pointer has rested on an element for 40 ms, is pressed on it, or focus enters it; or
+- **after the action**, from a queue of at most 64, one job per task so that input gets a turn in between.
+
+**The trust rule.** A result counts as `verified` only if the page did not change between the check and the action. A mutation observer is the witness; it runs only while a result or a job is outstanding. If the page changed, navigated, or the target was removed, the action is `unresolved` with that reason. A result is never transferred to another element and nothing is guessed. Finalisation leaves no action pending.
+
+| Criterion | Result |
+|---|---|
+| **A29 synchronous capture within 2 ms** | Capturing handler 0.1 to 0.7 ms in every test, including on a 3,000-row table; intent handlers at most 0.4 ms. Asserted per action, not as a median |
+| **A30 asynchronous resolution, measured** | Small pages 0.5 to 6.6 ms. Look-alike rows: 50 rows 10.4 ms, 300 rows 20.0 ms, **3,000 rows 374 ms** (122 ms when queued after a scripted click). Both 3,000-row results raised `locator_slow` |
+
+| Required regression test | Outcome |
+|---|---|
+| Small pages; duplicate labels and nested buttons; dynamic ids | 10 of 10 verified before the action; 17 of 17 locators confirmed by the real Playwright library |
+| 50, 300, 3,000 look-alike rows | Verified, each locator its own row's; handler under 1 ms; cost as above |
+| Rapid consecutive clicks (20, no pause, page changes on each) | 20 actions in order; 13 verified, 7 unresolved in one run, 11 and 9 in another; none carries the other button's locator |
+| Navigation immediately after a click | Pointed: verified before. Scripted: the check raced the navigation and won in the recorded run; if it loses the action is unresolved |
+| DOM mutation immediately after a click | Scripted: unresolved (page changed). Pointed: verified with the button's name as it was when clicked |
+| Target removal before verification | Unresolved (target removed); evidence still names what was clicked |
+| High-volume interactions while the resolver is busy | 30 of 30 verified in order; the last waited 375 ms in the queue. 100 at once: 64 queued, 25 refused explicitly, 11 already verified |
+| Cancellation and shutdown with pending locator work | Stopped in 174 ms; all 10 actions kept and settled as "recording ended" |
+
+**What this does not solve.** Stated plainly, as asked:
+
+- **The cost is moved, not removed.** A 3,000-row table still takes 374 ms of the page's thread per resolution. It now falls while the pointer rests or after the click, not inside the click. Input that arrives during a resolution waits for it; the wait is recorded per action (`input_delay_ms`).
+- **Speculative work.** An element the pointer rests on is checked whether or not it is then clicked. How much of that work is wasted on a real application is **not measured**.
+- **Fast interactions on pages that react by changing.** With no pause between clicks, 7 to 9 of 20 actions were unresolved. A person pausing 40 ms or more before a click is the case that resolves; automated input often is not.
+- **A page that changes continuously** (DOM-driven animation, a ticking clock) keeps invalidating results; re-checks stop after four attempts and actions there will mostly be unresolved. **Not tested.**
+- **What the mutation observer cannot see:** property changes (`value`, `checked`), style-only changes, and changes inside shadow roots other than the target's own. A locator verified across such a change would not be flagged.
+- **Selecting from a `<select>` by keyboard** was verified after the action, not before, in the action test. I did not find out why the earlier check was not used.
+- When several actions are fired by one script, the handler time recorded for all but the last excludes the cost of sending its own report (the complete figure arrives too late to attach).
 
 ## Limitations (new or changed on Day 2)
 
@@ -140,7 +177,7 @@ No architecture change was made to move these numbers. The baseline tag is untou
 
 ## Outstanding issues
 
-1. A13: ten consecutive idle invocations still to be run; action-handler clause needs the decision above.
+1. A13: ten consecutive idle invocations still to be run.
 2. `std::process::Command` still inherits all inheritable handles (worked around on Day 1).
 3. No reference applications yet: every figure is from the spike test app and fixtures.
 4. Assertions are not recorded; locators have not been exercised by a generated test (Day 4).

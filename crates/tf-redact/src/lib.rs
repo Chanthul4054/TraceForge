@@ -12,7 +12,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use tf_model::{Action, Exchange, Headers, Event};
+use tf_model::{Action, Event, Exchange, Headers, Locator, Resolution};
 
 /// A serialized record that has passed the redactor. The field is private: there is no other constructor.
 pub struct Redacted(String);
@@ -136,6 +136,7 @@ impl Redactor {
         match event {
             Event::Exchange(e) => self.exchange(e),
             Event::Action(a) => self.action(a),
+            Event::LocatorResolved { locators, resolution, .. } => self.locators(locators, resolution),
             Event::Navigation { url } => *url = self.url(url),
             Event::SessionStarted { target_url, .. } => *target_url = self.url(target_url),
             Event::Warning { detail, .. } => *detail = self.text(detail),
@@ -332,13 +333,30 @@ impl Redactor {
     pub fn action(&mut self, a: &mut Action) {
         a.value = if a.secret { None } else { a.value.take().map(|v| self.text(&v)) };
         a.url = self.url(&a.url);
-        // Locators quote text from the page. If that text is a secret, the locator is redacted and can no
-        // longer find anything, so it is marked unverified: a missing step is reported, a secret is not kept.
-        for l in &mut a.locators {
+        if let Some(t) = &mut a.target {
+            t.text = self.text(&t.text);
+            for v in t.attrs.values_mut() {
+                *v = self.text(v);
+            }
+        }
+        self.locators(&mut a.locators, &mut a.resolution);
+    }
+
+    /// Locators quote text from the page. If that text is a secret, the locator is redacted and can no longer
+    /// find anything, so it is marked unverified, and a resolution left without a usable locator becomes
+    /// unresolved: a missing step is reported, a secret is not kept.
+    fn locators(&mut self, list: &mut [Locator], resolution: &mut Resolution) {
+        for l in list.iter_mut() {
             let selector = self.text(&l.selector);
             if selector != l.selector {
                 (l.selector, l.code, l.matches, l.hits_target) = (selector, self.text(&l.code), 0, false);
             }
+        }
+        if let Resolution::Unresolved { reason } = resolution {
+            *reason = self.text(reason);
+        }
+        if matches!(resolution, Resolution::Verified { .. }) && !list.iter().any(Locator::verified) {
+            *resolution = Resolution::Unresolved { reason: "the locator quoted a secret and was redacted".into() };
         }
     }
 
@@ -466,11 +484,22 @@ mod tests {
     #[test] fn locator_quoting_a_secret_is_redacted_and_unverified() {
         let mut r = Redactor::new();
         let loc = |text: &str| Locator { kind: LocatorKind::Preferred, selector: format!("internal:text=\"{text}\"i"), code: format!("getByText('{text}')"), matches: 1, hits_target: true };
-        let mut a = Action { id: 1, action: ActionKind::Click, locators: vec![loc(S), loc("Save")], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true };
+        let verified = Resolution::Verified { when: ResolvedWhen::BeforeAction, resolve_ms: 1.0, queued_ms: 0.0 };
+        let target = Target { tag: "button".into(), attrs: [("aria-label".to_string(), S.to_string())].into(), text: format!("copy {S}"), path: vec![0] };
+        let mut a = Action { id: 1, locators: vec![loc(S), loc("Save")], resolution: verified.clone(), target: Some(target), url: "http://a.test/".into(), top_frame: true, ..Default::default() };
         r.action(&mut a);
         clean(&serde_json::to_string(&a).unwrap());
         assert!(!a.locators[0].verified(), "a redacted locator must not be offered for generation");
-        assert_eq!(a.locators[1], loc("Save"), "an ordinary locator is untouched");
+        assert_eq!((&a.locators[1], &a.resolution), (&loc("Save"), &verified), "an ordinary locator is untouched");
+
+        // The only locator quoted the secret: the action is unresolved, whichever record carried the result.
+        let mut a = Action { id: 2, locators: vec![loc(S)], resolution: verified.clone(), ..Default::default() };
+        r.action(&mut a);
+        assert!(matches!(a.resolution, Resolution::Unresolved { .. }) && a.locator().is_none());
+        let mut late = Event::LocatorResolved { action_id: 3, locators: vec![loc(S)], resolution: verified };
+        r.event(&mut late);
+        clean(&serde_json::to_string(&late).unwrap());
+        assert!(matches!(late, Event::LocatorResolved { resolution: Resolution::Unresolved { .. }, .. }));
     }
     #[test] fn backlog_is_raised_by_named_secrets_only() {
         let mut r = Redactor::new();
@@ -593,7 +622,7 @@ mod tests {
     #[test] fn secret_action_never_carries_a_value() {
         let mut r = Redactor::new();
         // Hostile or buggy page: marks the field secret but sends the value anyway.
-        let mut a = Action { action: ActionKind::Fill, locators: vec![], value: Some(LOW.into()), secret: true, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, id: 1 };
+        let mut a = Action { action: ActionKind::Fill, locators: vec![], value: Some(LOW.into()), secret: true, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, id: 1, ..Default::default() };
         r.action(&mut a);
         assert_eq!(a.value, None);
     }

@@ -173,9 +173,23 @@ struct PageMessage {
     url: String,
     #[serde(default)]
     top: bool,
-    /// Time the page spent generating locators, in ms.
     #[serde(default)]
-    gen_ms: f64,
+    target: Option<Target>,
+    /// `verified`, `unresolved`, or empty: the result follows in a `locators` message.
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    resolve_ms: f64,
+    #[serde(default)]
+    queued_ms: f64,
+    #[serde(default)]
+    delay_ms: f64,
+    #[serde(default)]
+    intent_ms: f64,
+    #[serde(default)]
+    capture_ms: Option<f64>,
 }
 
 /// An action whose dispatch the page has not yet reported as finished.
@@ -184,6 +198,8 @@ struct PendingAction {
     wall_ms: f64,
     action: Action,
     since: Instant,
+    /// Warnings about this action's locator, written right after it.
+    notes: Vec<Event>,
 }
 
 struct Actions {
@@ -193,6 +209,48 @@ struct Actions {
     last: Option<(u64, u64)>,
     /// A re-opened dispatch window: (id in the page, id in the session, since when).
     resumed: Option<(u64, u64, Instant)>,
+    /// Actions whose locator result has not arrived: id in the page -> id in the session.
+    awaiting: std::collections::BTreeMap<u64, u64>,
+}
+
+fn finite(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
+/// What the page reported about a locator, checked: the page's word is not taken for `verified`.
+fn settle(status: &str, locators: Vec<Locator>, reason: &str, when: ResolvedWhen, resolve_ms: f64, queued_ms: f64) -> (Vec<Locator>, Resolution) {
+    if status != "verified" {
+        return (vec![], Resolution::Unresolved { reason: reason.chars().take(120).collect() });
+    }
+    if locators.iter().any(Locator::verified) {
+        (locators, Resolution::Verified { when, resolve_ms: finite(resolve_ms) as f32, queued_ms: finite(queued_ms) as f32 })
+    } else {
+        (vec![], Resolution::Unresolved { reason: "the engine found no locator that matches only the target".into() })
+    }
+}
+
+/// Count a result and say in the session what a reader must know: unresolved, or slow.
+fn report(action: u64, resolution: &Resolution, stats: &mut Stats) -> Vec<Event> {
+    let mut notes = Vec::new();
+    match resolution {
+        Resolution::Verified { when, resolve_ms, queued_ms } => {
+            match when {
+                ResolvedWhen::BeforeAction => stats.locators_before += 1,
+                ResolvedWhen::AfterAction => stats.locators_after += 1,
+            }
+            stats.locator_ms_max = stats.locator_ms_max.max(*resolve_ms as f64);
+            stats.locator_queue_ms_max = stats.locator_queue_ms_max.max(*queued_ms as f64);
+            if *resolve_ms > SLOW_LOCATOR_MS {
+                notes.push(Event::Warning { code: WarningCode::LocatorSlow, detail: format!("action {action}: locator resolution took {resolve_ms:.0} ms of the page's thread") });
+            }
+        }
+        Resolution::Unresolved { reason } => {
+            stats.locators_unresolved += 1;
+            notes.push(Event::Warning { code: WarningCode::LocatorUnverified, detail: format!("action {action}: {reason}") });
+        }
+        Resolution::Pending => {}
+    }
+    notes
 }
 impl Actions {
     /// Write out the pending action. `clean`: its dispatch ended with the page's own "end" message.
@@ -201,9 +259,17 @@ impl Actions {
         if let Some(p) = self.pending.take() {
             net.end_dispatch(p.action.id, clean);
             self.last = Some((p.page_id, p.action.id));
-            let unverified = p.action.locator().is_none().then(|| Event::Warning { code: WarningCode::LocatorUnverified, detail: format!("action {}", p.action.id) });
             out.push(Captured { hold: None, wall_ms: p.wall_ms, event: Event::Action(p.action) });
-            out.extend(unverified.map(|event| Captured { hold: None, wall_ms: p.wall_ms, event }));
+            out.extend(p.notes.into_iter().map(|event| Captured { hold: None, wall_ms: p.wall_ms, event }));
+        }
+    }
+    /// The document is gone or the recording is over: every action still waiting for a locator gets its answer.
+    fn abandon(&mut self, reason: &str, net: &mut Network, out: &mut Vec<Captured>) {
+        for (_, action) in std::mem::take(&mut self.awaiting) {
+            let resolution = Resolution::Unresolved { reason: reason.into() };
+            let notes = report(action, &resolution, &mut net.stats);
+            out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::LocatorResolved { action_id: action, locators: vec![], resolution } });
+            out.extend(notes.into_iter().map(|event| Captured { hold: None, wall_ms: now_ms(), event }));
         }
     }
     fn end_resumed(&mut self, clean: bool, net: &mut Network) {
@@ -231,6 +297,7 @@ impl Actions {
         match msg.kind.as_str() {
             "doc" if msg.top => {
                 self.finish(false, net, out);
+                self.abandon("the page navigated before the target could be verified", net, out);
                 out.push(Captured { hold: None, wall_ms: msg.t, event: Event::Navigation { url: msg.url } });
             }
             "doc" => {}
@@ -250,15 +317,25 @@ impl Actions {
                 };
                 self.finish(false, net, out);
                 net.stats.actions += 1;
-                if msg.gen_ms.is_finite() { net.stats.locator_ms_max = net.stats.locator_ms_max.max(msg.gen_ms); }
+                net.stats.input_delay_ms_max = net.stats.input_delay_ms_max.max(finite(msg.delay_ms));
+                net.stats.capture_ms_max = net.stats.capture_ms_max.max(finite(msg.capture_ms.unwrap_or(0.0)));
+                net.stats.intent_ms_max = net.stats.intent_ms_max.max(finite(msg.intent_ms));
+                // Verified before the action, refused by the page, or still to come.
+                let (locators, resolution) = if msg.status.is_empty() {
+                    self.awaiting.insert(msg.id, self.next_id + 1);
+                    (vec![], Resolution::Pending)
+                } else {
+                    settle(&msg.status, msg.locators, &msg.reason, ResolvedWhen::BeforeAction, msg.resolve_ms, 0.0)
+                };
+                let notes = report(self.next_id + 1, &resolution, &mut net.stats);
                 self.next_id += 1;
                 net.begin_dispatch(self.next_id);
                 self.pending = Some(PendingAction {
-                    page_id: msg.id, wall_ms: msg.t, since: Instant::now(),
+                    page_id: msg.id, wall_ms: msg.t, since: Instant::now(), notes,
                     action: Action {
                         id: self.next_id,
                         action: kind,
-                        locators: msg.locators,
+                        target: msg.target, locators, resolution, capture_ms: msg.capture_ms.map(|v| finite(v) as f32), input_delay_ms: finite(msg.delay_ms) as f32,
                         // Enforced here as well as in the page and the redactor.
                         value: match kind {
                             ActionKind::Fill | ActionKind::Select if !msg.secret => msg.value,
@@ -269,8 +346,19 @@ impl Actions {
                     },
                 });
             }
+            // The result for an action that was reported without one.
+            "locators" => {
+                if let Some(action) = self.awaiting.remove(&msg.id) {
+                    let (locators, resolution) = settle(&msg.status, msg.locators, &msg.reason, ResolvedWhen::AfterAction, msg.resolve_ms, msg.queued_ms);
+                    let notes = report(action, &resolution, &mut net.stats);
+                    out.push(Captured { hold: None, wall_ms: msg.t, event: Event::LocatorResolved { action_id: action, locators, resolution } });
+                    out.extend(notes.into_iter().map(|event| Captured { hold: None, wall_ms: msg.t, event }));
+                }
+            }
             "end" => {
-                if self.pending.as_ref().is_some_and(|p| p.page_id == msg.id) {
+                if let Some(p) = self.pending.as_mut().filter(|p| p.page_id == msg.id) {
+                    p.action.capture_ms = msg.capture_ms.map(|v| finite(v) as f32);
+                    net.stats.capture_ms_max = net.stats.capture_ms_max.max(finite(msg.capture_ms.unwrap_or(0.0)));
                     self.finish(true, net, out);
                 } else if self.resumed.is_some_and(|r| r.0 == msg.id) {
                     self.end_resumed(true, net);
@@ -314,7 +402,7 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Rec
     // Bounded by the body budget in practice (each result holds its room); the bound here caps the rest.
     let (body_tx, mut body_rx) = mpsc::channel::<BodyResult>(256);
     let mut net = Network::new(cdp.clone(), page.clone(), body_tx, body_bytes);
-    let mut actions = Actions { pending: None, next_id: 0, last: None, resumed: None };
+    let mut actions = Actions { pending: None, next_id: 0, last: None, resumed: None, awaiting: Default::default() };
     let mut out: Vec<Captured> = Vec::new();
 
     // Heartbeat: a browser that is alive but hung sends no events and closes no pipe.
@@ -395,6 +483,7 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Rec
         net.on_body(b, &mut out);
     }
     actions.finish(false, &mut net, &mut out);
+    actions.abandon("the recording ended before the target could be verified", &mut net, &mut out);
     net.close_all(&mut out);
     let s = &net.stats;
     if s.backpressure_ms >= 1000 || s.bodies_overloaded > 0 {

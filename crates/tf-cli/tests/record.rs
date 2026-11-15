@@ -117,6 +117,11 @@ async fn recorded_session_contains_no_seeded_secret_at_any_point() {
     assert!(login.attribution.assertable_action().is_some());
     assert!(api.iter().any(|e| matches!(&e.attribution, Attribution::Ambiguous { candidates } if candidates.len() >= 2)), "ambiguous attributions must be preserved, not resolved");
     assert!(matches!(recs.last().unwrap().event, Event::SessionEnded { reason: EndReason::Stopped }));
+    // Every action in a finalised session has its locator result: verified, or unresolved with a reason.
+    let actions: Vec<&Action> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some(a), _ => None }).collect();
+    assert!(!actions.is_empty() && actions.iter().all(|a| a.resolution != Resolution::Pending && a.target.is_some()), "{:?}", actions.iter().map(|a| &a.resolution).collect::<Vec<_>>());
+    assert!(actions.iter().all(|a| a.locator().is_some() == matches!(a.resolution, Resolution::Verified { .. })));
+    println!("locators in the finalised session: {:?}", actions.iter().map(|a| match &a.resolution { Resolution::Verified { when, .. } => format!("{when:?}"), Resolution::Unresolved { reason } => format!("unresolved ({reason})"), Resolution::Pending => "pending".into() }).collect::<Vec<_>>());
     assert_eq!(std::fs::read_dir(data.join("profiles")).unwrap().count(), 0, "browser profile must be gone");
 }
 

@@ -38,7 +38,7 @@ impl Session {
         });
         let page = Page { cdp: h.cdp.clone(), session: h.page.clone() };
         page.wait_for("location.pathname==='/' && document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
-        page.wait_engine().await;
+        page.settle().await;
         Session { h, page, log, collector, _gate }
     }
 
@@ -69,6 +69,51 @@ impl Session {
         self.page.eval("window.__old = 1").await;
         self.page.eval(trigger).await;
         self.page.wait_for("!window.__old && document.readyState==='complete'").await;
-        self.page.wait_engine().await;
+        self.page.settle().await;
     }
+}
+
+/// Actions in order, each with its locator result copied in if that result arrived later (what
+/// finalisation does). An action still `Pending` here has no result in the log.
+pub fn settled(log: &[Captured]) -> Vec<Action> {
+    let late: std::collections::HashMap<u64, (&Vec<Locator>, &Resolution)> = log.iter().filter_map(|c| match &c.event {
+        Event::LocatorResolved { action_id, locators, resolution } => Some((*action_id, (locators, resolution))),
+        _ => None,
+    }).collect();
+    log.iter().filter_map(|c| match &c.event {
+        Event::Action(a) => {
+            let mut a = a.clone();
+            if let (Resolution::Pending, Some((l, r))) = (&a.resolution, late.get(&a.id)) {
+                (a.locators, a.resolution) = ((*l).clone(), (*r).clone());
+            }
+            Some(a)
+        }
+        _ => None,
+    }).collect()
+}
+
+impl Session {
+    pub fn snapshot(&self) -> Vec<Captured> {
+        self.log.lock().unwrap().iter().map(|(_, c)| c.clone()).collect()
+    }
+    /// Wait until `n` actions are recorded and none of them is still waiting for its locator result.
+    pub async fn actions(&self, n: usize) -> Vec<Action> {
+        for _ in 0..500 {
+            let a = settled(&self.snapshot());
+            if a.len() >= n && a.iter().all(|a| a.resolution != Resolution::Pending) {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("expected {n} settled actions, have {:?}", settled(&self.snapshot()).iter().map(|a| &a.resolution).collect::<Vec<_>>());
+    }
+}
+
+/// The recorder's own handlers must stay inside the 2 ms budget, action by action, not on average.
+pub fn assert_handlers_within_budget(actions: &[Action], stats: &Stats) {
+    for a in actions {
+        let ms = a.capture_ms.unwrap_or_else(|| panic!("action {} did not report its handler time", a.id));
+        assert!(ms < 2.0, "action {}: the capturing handler took {ms:.2} ms", a.id);
+    }
+    assert!(stats.intent_ms_max < 2.0, "an intent handler took {:.2} ms", stats.intent_ms_max);
 }

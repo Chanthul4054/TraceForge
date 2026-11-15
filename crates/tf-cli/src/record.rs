@@ -45,6 +45,8 @@ pub struct Outcome {
     pub replay_blockers: Vec<(String, String)>,
     /// WebSockets opened during the recording. Their traffic is not recorded.
     pub websockets: usize,
+    /// One line per action whose locator is unresolved or was slow to resolve, as written into the session.
+    pub locator_notes: Vec<String>,
     pub stats: Stats,
 }
 
@@ -96,7 +98,7 @@ where
     let drive = drive(Live { cdp: handle.cdp.clone(), page: handle.page.clone(), browser_pid: handle.browser_pid, session_dir: session_dir.clone() });
     tokio::pin!(drive);
     let (mut driving, mut seq, mut reason, mut failed) = (true, 0u64, EndReason::BrowserCrashed, None);
-    let (mut replay_blockers, mut websockets) = (Vec::new(), 0);
+    let (mut replay_blockers, mut websockets, mut locator_notes) = (Vec::new(), 0, Vec::new());
     loop {
         tokio::select! {
             c = events.recv() => {
@@ -111,6 +113,7 @@ where
                 match &event {
                     Event::Exchange(e) => if let Some(why) = tf_analyze::replay_blocker(e) { replay_blockers.push((format!("{} {}", e.method, e.url), why)); },
                     Event::Warning { code: WarningCode::WebSocketNotRecorded, .. } => websockets += 1,
+                    Event::Warning { code: WarningCode::LocatorUnverified | WarningCode::LocatorSlow, detail } => locator_notes.push(detail.clone()),
                     _ => {}
                 }
                 // Redacted before the first byte reaches disk; `append` accepts nothing else.
@@ -139,5 +142,5 @@ where
     }
     writer.finalize(&mut redactor)?;
     let (records, session_file) = (seq as usize, session_dir.join(crate::session::FINAL));
-    Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, replay_blockers, websockets, stats })
+    Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, replay_blockers, websockets, locator_notes, stats })
 }

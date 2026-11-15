@@ -108,6 +108,8 @@ fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
             }
         }
         tf_analyze::attribute(&mut light);
+        // Locator results that arrived after their action, by action id.
+        let resolved: HashMap<u64, (Vec<Locator>, Resolution)> = light.iter().filter_map(|r| match &r.event { Event::LocatorResolved { action_id, locators, resolution } => Some((*action_id, (locators.clone(), resolution.clone()))), _ => None }).collect();
         let attribution: HashMap<u64, Attribution> = light.into_iter().filter_map(|r| match r.event { Event::Exchange(e) => Some((r.seq, e.attribution)), _ => None }).collect();
 
         // Pass 2: apply attribution and seal each record again, now with every secret the session revealed.
@@ -118,6 +120,15 @@ fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
             if let Event::Exchange(e) = &mut r.event {
                 if let Some(a) = attribution.get(&r.seq) {
                     e.attribution = a.clone();
+                }
+            }
+            // No action leaves finalisation pending: it has its result, or it says why it has none.
+            if let Event::Action(a) = &mut r.event {
+                if a.resolution == Resolution::Pending {
+                    (a.locators, a.resolution) = match resolved.get(&a.id) {
+                        Some((l, r)) if *r != Resolution::Pending => (l.clone(), r.clone()),
+                        _ => (vec![], Resolution::Unresolved { reason: "the recording ended before the target could be verified".into() }),
+                    };
                 }
             }
             let sealed = redactor.seal(&r);
@@ -304,7 +315,7 @@ mod tests {
         w.append(&sealed).unwrap();
     }
     fn click(id: u64) -> Event {
-        Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true })
+        Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true, ..Default::default() })
     }
 
     #[test]
@@ -442,6 +453,27 @@ mod tests {
         assert!(matches!(discard(&d), Err(SessionError::NotQuarantined(_))));
         assert!(d.join(FINAL).exists());
         assert!(matches!(discard(d.parent().unwrap()), Err(SessionError::NotQuarantined(_))));
+    }
+
+    #[test]
+    fn finalisation_settles_every_pending_action() {
+        let d = dir("settle");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        let loc = Locator { kind: LocatorKind::Preferred, selector: "internal:testid=[data-testid=\"save\"s]".into(), code: "getByTestId('save')".into(), matches: 1, hits_target: true };
+        let verified = Resolution::Verified { when: ResolvedWhen::AfterAction, resolve_ms: 61.0, queued_ms: 9.0 };
+        let changed = Resolution::Unresolved { reason: "the page changed before the target could be verified".into() };
+        write(&mut w, &mut red, 1, 0.0, click(1)); // result arrives later
+        write(&mut w, &mut red, 2, 1.0, click(2)); // result arrives later: unresolved
+        write(&mut w, &mut red, 3, 2.0, click(3)); // no result ever arrives
+        write(&mut w, &mut red, 4, 3.0, Event::LocatorResolved { action_id: 2, locators: vec![], resolution: changed.clone() });
+        write(&mut w, &mut red, 5, 4.0, Event::LocatorResolved { action_id: 1, locators: vec![loc.clone()], resolution: verified.clone() });
+        w.finalize(&mut red).unwrap();
+        let recs = load_session(&d).unwrap();
+        let action = |i: usize| match &recs[i].event { Event::Action(a) => a.clone(), e => panic!("{e:?}") };
+        assert_eq!((action(0).resolution, action(0).locator().cloned()), (verified, Some(loc)));
+        assert_eq!((action(1).resolution, action(1).locator()), (changed, None));
+        assert!(matches!(action(2).resolution, Resolution::Unresolved { ref reason } if reason.contains("recording ended")), "{:?}", action(2).resolution);
+        assert_eq!(recs.len(), 5, "the result records stay as evidence");
     }
 
     #[test]

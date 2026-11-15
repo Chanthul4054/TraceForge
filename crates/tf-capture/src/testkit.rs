@@ -153,14 +153,15 @@ impl Page {
         panic!("timed out waiting for: {expr}");
     }
 
-    /// Wait until the recorder in the current top document holds the locator engine (it asks for it after load).
-    pub async fn wait_engine(&self) {
+    /// Wait until the recorder in the current top document holds the locator engine and has no locator work
+    /// waiting or running: what a person's pause before the next action amounts to.
+    pub async fn settle(&self) {
         for _ in 0..400 {
             let ready = async {
                 let frame = self.call("Page.getFrameTree", json!({})).await.ok()?["frameTree"]["frame"]["id"].clone();
                 // Same name as the recorder's world: Chrome returns that world, not a new one.
                 let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "__tf"})).await.ok()?;
-                let r = self.call("Runtime.evaluate", json!({"contextId": world["executionContextId"], "expression": "!!(globalThis.__tfEngine && globalThis.__tfEngine.ready)", "returnByValue": true})).await.ok()?;
+                let r = self.call("Runtime.evaluate", json!({"contextId": world["executionContextId"], "expression": "!!(globalThis.__tfIdle && globalThis.__tfIdle())", "returnByValue": true})).await.ok()?;
                 (r["result"]["value"] == true).then_some(())
             };
             if ready.await.is_some() {
@@ -168,7 +169,7 @@ impl Page {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("the recorder never received the locator engine");
+        panic!("the recorder never became idle");
     }
 
     pub async fn centre_of(&self, selector: &str) -> (f64, f64) {
@@ -186,6 +187,22 @@ impl Page {
     pub async fn click(&self, selector: &str) {
         let (x, y) = self.centre_of(selector).await;
         self.click_at(x, y).await;
+    }
+    /// Move the pointer onto the element and let the recorder finish its work, as a person's hand does, then click.
+    pub async fn click_like_a_user(&self, selector: &str) {
+        let (x, y) = self.centre_of(selector).await;
+        self.hover_at(x, y).await;
+        self.press_at(x, y).await;
+    }
+    pub async fn hover_at(&self, x: f64, y: f64) {
+        self.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"})).await.unwrap();
+        self.settle().await;
+    }
+    /// Press and release where the pointer already is.
+    pub async fn press_at(&self, x: f64, y: f64) {
+        for t in ["mousePressed", "mouseReleased"] {
+            self.call("Input.dispatchMouseEvent", json!({"type": t, "x": x, "y": y, "button": "left", "clickCount": 1})).await.unwrap();
+        }
     }
     pub async fn type_into(&self, selector: &str, text: &str) {
         self.click(selector).await;
