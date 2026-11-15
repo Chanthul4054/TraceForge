@@ -276,6 +276,8 @@ flow-name/
   .env.example               # names of redacted secrets, if the live mode needs them
 ```
 
+*(rev 6)* **As built on Day 3** (`crates/tf-codegen`, details in DAY3.md): `flow.spec.ts`, `flow.fixtures.json`, `traceforge-routes.ts`, `playwright.config.ts`, `package.json`, `traceforge-report.json`. Differences from the list below, all open: no live mode and no `.env.example`; the clock is not frozen; a step waits on the recorded answer being served (`tf.served(id)`), not on `waitForResponse`; locators are executed as the engine's selector through `page.locator(<string literal>)` so that no recorded text is ever code; matching is exact apart from redaction placeholders and JSON spelling (no templating).
+
 - Each action becomes a `test.step`. An action with attributed requests is wrapped as `Promise.all([page.waitForResponse(matcher), action])`. No fixed sleeps, ever.
 - Two run modes from the same test: `TF_MODE=mock` (default, hermetic) and `TF_MODE=live` (real backend, fixtures unused, secrets from env).
 - Clock is frozen with `page.clock` to the recording time in mock mode.
@@ -423,8 +425,8 @@ Each increment is built and tested on its own. An increment is not done until it
 |---|---|---|
 | 1 | *(rev 2)* The six increments in §7.1a: `tf-model`, `tf-redact`, `tf-capture`, CLI `record` | Every API request the test server received is recorded; A9, A13, A21–A24 measured |
 | 2 | *(rev 4)* Locators through the Playwright engine; select, checkbox, radio, Enter, link actions; quarantine recovery and deletion; bounded queues with backpressure; `tf-store` interface over the append-only files (SQLite moved to Day 5) | Every recorded locator resolves in real Playwright; killed recorder is recoverable; nothing lost under full queues; A25 |
-| 3 | `tf-analyze`: attribution with explicit ambiguity, noise classes, URL templating, volatile fields, captures, fixture keys | A7 on hand-labelled flows; A26 rapid-click tests: zero wrong confident attributions; property tests green |
-| 4 | `tf-codegen` (Playwright + fixtures + route helper), `tf-verify`, CLI `generate`/`verify` | 5 reference flows each pass 5/5 in mock mode from the CLI, no hand edits |
+| 3 | *(rev 6)* `tf-codegen`: Playwright project, fixtures and route helper from a session; CLI `generate`; every blocker explicit (`step_blockers`, `replay_blockers`). Attribution was done on Day 1. **Moved to Day 4, not built:** URL templating, volatile fields, captures, noise classes | Generated files accepted by Playwright's loader; no blocker silently ignored; A28 generator half |
+| 4 | *(rev 6)* `tf-verify` and CLI `verify`: run the generated test and report. Whatever replay shows is needed of templating and volatile fields | 5 reference flows each pass 5/5 in mock mode from the CLI, no hand edits |
 | 5 | *(rev 4)* SQLite backend for `tf-store` (must pass `contract::check`, then import existing sessions); `tf-server` (REST, WS, auth), React shell, `RecordBar`, `Timeline`, `ExchangeInspector` | Record and inspect a session entirely from the UI; 10k-event session scrolls smoothly |
 | 6 | Editing (`ActionEditor`, re-assign, `AssertionPicker`), `OutputPanel` + `VerifyReport`, `RedactionReport`, bundle export/import | Edit → regenerate → verify loop works; exported bundle imports on a second machine |
 | 7 | Hardening: acceptance suite, 30-minute soak (A14), final A13 verification, **isolated `Network.streamResourceContent` investigation (§7.2a)**, unsupported-feature flags, Windows binary, README | All §8 criteria measured and recorded, pass or fail |
@@ -551,6 +553,8 @@ Determinism rule: generators take no clock and no random source. Same bundle and
 | 2026-11-15 | Locators are generated and checked by Playwright's own in-page selector engine (vendored from `playwright-core` 1.65.1, Apache-2.0, `crates/tf-capture/vendor/`), loaded after page load into an isolated JavaScript world. An action without a locator the engine resolved to exactly its element is flagged `locator_unverified`; nothing is guessed. |
 | 2026-11-15 | Queues: every queue in the recorder is bounded (browser events 8,192; captured events 1,024; body results 256; response body text held at once 128 MB). A full queue makes the stage before it wait, back to the paused response in the browser; nothing is dropped. The only thing given up is a body that finds no room within the 30 s copy limit: recorded `unavailable(recorder overloaded)`, listed as a replay blocker. Falling behind is written into the session as `recorder_overloaded`. |
 | 2026-11-15 | Day 2 acceptance decision: event capture is separated from locator resolution. The failed "< 2 ms per action handler" clause is replaced by A29 (synchronous capture within 2 ms) and A30 (asynchronous resolution, measured, warned above 50 ms, explicit `unresolved`). Approximate locators are not to return; the Playwright engine stays the authority. A13 stays open. Day 3 waits for review. |
+| 2026-11-16 | Day 3 is the generator (user brief), not the analysis features the roadmap had there. Templating, volatile fields, captures and noise classes are not built and move to Day 4, to be driven by what replay shows. Live mode, frozen clock and `.env.example` (5.7) left open. |
+| 2026-11-16 | A recovered session generates nothing unless `--allow-recovered` is given; the result is then `untrusted`, never `complete`. |
 
 ### 10.2 Evidence ledger
 
@@ -680,6 +684,15 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | Cost of checking ahead | `investigate` as above, `speculative_resolution_cost` | Rest 40 ms: 6 to 23 checks, 2 to 19 unused, 119 to 279 ms; no rest: 23 checks, 19 unused at every dwell; 3 of 3 verified with, 0 of 3 without. Input held up at most 2.6 ms |
 | 2026-11-15 | A13 budgets after the follow-up (monitoring) | `cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture`, 3 times, CPU 0 to 10% | Page load +9.8 / +9.6 / +9.3 ms; per call +0.44 / +0.43 / +0.42 ms. A13 remains OPEN |
 | 2026-11-15 | Full workspace suite after the follow-up | `cargo test --workspace` | 154 passed, 0 failed |
+
+| 2026-11-16 | Generator: 15 required cases, exhaustive blocker check, hostile text, malformed sessions | `cargo test -p tf-codegen` | 19 of 19. `no_blocker_is_ever_silently_ignored`: 64 sessions, 192 blockers, each in the report once, each stops the test at its place, none generated or waited on |
+| 2026-11-16 | Generated projects are accepted by Playwright's loader (not run) | same; `playwright test --list` on 11 generated projects with Playwright 1.65.1 | 11 of 11 list 1 test in 1 file. No browser replay was run |
+| 2026-11-16 | Generated route helper answers as recorded | same; `drive-routes.mjs` runs the generated helper on its generated fixtures | Repeated calls answered in recorded order, last repeats; unrecorded and unavailable calls failed and listed; redacted parts wildcarded, everything else exact; other origins blocked |
+| 2026-11-16 | A28 generator half: an unrecorded body is never replaced | `cargo test -p tf-codegen t10 no_blocker` | Each of 5 body states, a redirect and a lost body: no `response` in the fixture, listed in the report, call fails on replay |
+| 2026-11-16 | `generate` through the binary from a real recording and from the store | `cargo test -p tf-cli --test generate` | 2 of 2. 6 recorded actions = 6 steps in order; login wait attached to the sign-in click; 0 of 6 seeded secrets in any generated file (raw, URL-encoded, base64); cross-origin frame makes the result `incomplete`; quarantined refused by the store; recovered blocked, `untrusted` with the flag; regenerated bytes identical |
+| 2026-11-16 | A10, partial: hostile recorded text stays in string literals | `cargo test -p tf-codegen hostile` | 9 hostile strings in 7 positions: code structure unchanged, 5 loaded by Playwright. The 200-string corpus of A10 is not built |
+| 2026-11-16 | Generation time | `cargo test -p tf-codegen --release large -- --nocapture` | 500 actions and 5,000 exchanges, 14.4 MB of output: 18 ms release, 250 ms debug. Real session through the binary: 18 ms |
+| 2026-11-16 | Full workspace suite after Day 3 | `cargo test --workspace` | 175 passed, 0 failed |
 
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 
