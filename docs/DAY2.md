@@ -122,7 +122,7 @@ No architecture change was made to move these numbers. The baseline tag is untou
 
 ## Capture separated from locator resolution (acceptance decision, rev 5)
 
-Commit: the one after `644ecad`. Full suite: 144 passed.
+Commit `aa52468`. Full suite: 144 passed.
 
 **What changed.** The event handler no longer calls the locator engine. It records the action, the element, DOM evidence of the element (tag, key attributes, up to 80 characters of text, position path) and its place in the event order, then returns. Playwright's engine runs in a task of its own:
 
