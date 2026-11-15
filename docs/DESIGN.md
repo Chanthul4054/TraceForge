@@ -653,6 +653,8 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | Session file tests after the move into `tf-store`; the recorder now reaches storage through `SessionStore` | `cargo test -p tf-store` and `cargo test -p tf-cli` | 9 passed; 6 passed |
 | 2026-11-15 | Full workspace suite after the storage step | `cargo test --workspace` | 137 passed, 0 failed |
 
+| 2026-11-15 | **A14 / sustained high volume on the final Day 2 code** (bounded queues, locator engine, storage interface), idle machine | `cargo test -p tf-cli --release --test perf soak -- --ignored --nocapture` | passed; 72,040 of 72,040 bodies; 77,448 records, 0 unparsable; working set middle third avg 15.2 MB, last third 15.9 MB (Day 1: 12.0 / 12.8); peak 71.3 MB at finalisation; finalisation 5.4 s; 0 copy timeouts |
+
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 
 <!-- ledger rows -->
