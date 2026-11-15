@@ -274,12 +274,12 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     // Pass 2: fixtures, in recorded order.
     let (mut fixtures, mut infos, mut missing, mut unavailable, mut review): (Vec<Fixture>, _, _, _, _) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut waits: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    let mut other_origins = BTreeSet::new();
+    let mut other_origins: BTreeMap<String, u64> = BTreeMap::new(); // origin -> first record that used it
     for r in recs {
         let Event::Exchange(e) = &r.event else { continue };
         if !tf_analyze::is_api(e) {
             if let Some((o, _)) = split_url(&e.url).filter(|(o, _)| *o != origin) {
-                other_origins.insert(o.to_string());
+                other_origins.entry(o.to_string()).or_insert(r.seq);
             }
             continue;
         }
@@ -399,8 +399,8 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     }
     let last_seq = recs.last().map_or(0, |r| r.seq);
     wait_url(&mut body, arrived.take(), &mut warnings, last_seq);
-    for o in &other_origins {
-        warnings.push(Problem { step: None, seq: 0, what: "other origin".into(), reason: format!("the page loaded resources from {o}; replay blocks every origin but the one under test") });
+    for (o, &seq) in &other_origins {
+        warnings.push(Problem { step: None, seq, what: "other origin".into(), reason: format!("the page loaded resources from {o}; replay blocks every origin but the one under test") });
     }
 
     // What makes the result less than the recording.

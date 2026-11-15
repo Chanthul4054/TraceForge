@@ -20,19 +20,23 @@ export type Fixture = {
 const pattern = (s: string) =>
   new RegExp('^' + s.split(/\{\{secret:[^}]*\}\}/).map(p => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\S]*') + '$');
 
+// A JSON body is compared by content, not by spelling: the recording stores it with sorted keys and no spaces.
+const sorted = (v: any): any => Array.isArray(v) ? v.map(sorted) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sorted(v[k])])) : v;
+const canon = (s: string) => { try { return JSON.stringify(sorted(JSON.parse(s))); } catch { return s; } };
+
 export async function install(page: Page, fixtures: Fixture[], origin: string) {
   const problems: string[] = [];
   const count = new Map<string, number>();
   const resolve = new Map<number, () => void>();
   const done = new Map<number, Promise<void>>();
   for (const f of fixtures) done.set(f.id, new Promise<void>(r => resolve.set(f.id, r)));
-  const known = fixtures.map(f => ({ f, key: `${f.method} ${f.url} ${f.requestBody ?? ''}`, url: pattern(f.url), body: pattern(f.requestBody ?? '') }));
+  const known = fixtures.map(f => ({ f, key: `${f.method} ${f.url} ${canon(f.requestBody ?? '')}`, url: pattern(f.url), body: pattern(canon(f.requestBody ?? '')) }));
 
   await page.route('**/*', async (route: Route) => {
     const req = route.request(), u = new URL(req.url()), type = req.resourceType();
     // The application itself comes from the server under test. Other origins are not contacted.
     if (type !== 'fetch' && type !== 'xhr') return u.origin === origin ? route.continue() : route.abort('blockedbyclient');
-    const url = u.origin === origin ? u.pathname + u.search : u.href, body = req.postData() ?? '';
+    const url = u.origin === origin ? u.pathname + u.search : u.href, body = canon(req.postData() ?? '');
     const hits = known.filter(k => k.f.method === req.method() && k.url.test(url) && k.body.test(body));
     if (!hits.length) {
       problems.push(`no recorded answer for ${req.method()} ${url}`);

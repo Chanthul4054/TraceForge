@@ -295,7 +295,8 @@ fn t09_matching_is_exact_except_where_the_recording_was_redacted() {
     let out = drive(&g, "t09", json!([
         r("GET", &format!("{ORIGIN}/api/user/42/items?token=abc.def&page=1"), None),          // redacted parts may differ
         r("GET", &format!("{ORIGIN}/api/user/42/items?token=abc&page=2"), None),              // anything else may not
-        r("POST", &format!("{ORIGIN}/api/login"), Some(r#"{"user":"ada","password":"hunter2"}"#)),
+        r("POST", &format!("{ORIGIN}/api/login"), Some("{ \"password\": \"hunter2\",
+  \"user\": \"ada\" }")), // same JSON, other spelling
         r("POST", &format!("{ORIGIN}/api/login"), Some(r#"{"user":"bob","password":"hunter2"}"#)),
         r("GET", "https://cdn.other.test/api/x", None),
         r("GET", &format!("{ORIGIN}/api/x"), None),                                           // same path, wrong origin
@@ -523,4 +524,24 @@ fn a_session_that_is_not_well_formed_generates_nothing() {
         assert_eq!(g.files.len(), 1, "{expect}: only the report is produced");
     }
     assert_eq!(gen(&Session { id: "empty".into(), records: vec![] }).status, Status::Blocked);
+}
+
+/// Not a budget from DESIGN.md, a measurement: generation is a few passes over the records.
+#[test]
+fn large_session_is_generated_quickly() {
+    let mut b = B::new();
+    for i in 0..500 {
+        let a = b.act(ActionKind::Click, &format!("Button {i}"), None);
+        for j in 0..10 {
+            b.api("GET", &format!("/api/items/{i}?page={j}"), None, &"x".repeat(2000), if j == 0 { by(a) } else { Attribution::Unattributed });
+        }
+    }
+    let session = b.end();
+    let started = std::time::Instant::now();
+    let g = gen(&session);
+    let took = started.elapsed();
+    let bytes: usize = g.files.iter().map(|f| f.text.len()).sum();
+    println!("500 actions and 5,000 exchanges: generated {} files, {:.1} MB, in {} ms ({} build)", g.files.len(), bytes as f64 / 1e6, took.as_millis(), if cfg!(debug_assertions) { "debug" } else { "release" });
+    assert_eq!((g.status, g.report.generated_actions.len(), g.report.fixtures.len()), (Status::Complete, 500, 5000));
+    assert!(took.as_secs() < 5, "{took:?}");
 }

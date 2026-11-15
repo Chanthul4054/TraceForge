@@ -201,6 +201,7 @@ dependencies = [
  "serde_json",
  "tf-analyze",
  "tf-capture",
+ "tf-codegen",
  "tf-model",
  "tf-redact",
  "tf-store",

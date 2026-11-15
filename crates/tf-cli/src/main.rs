@@ -3,7 +3,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 use traceforge::record::{record, RecordOptions};
 
-const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]\n       traceforge recover <session-dir>   rebuild a session from an interrupted recording\n       traceforge discard <session-dir>   delete an interrupted recording";
+const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]\n       traceforge generate <session-dir> [--out <dir>] [--allow-recovered]   write a Playwright project from a session
+       traceforge recover <session-dir>   rebuild a session from an interrupted recording\n       traceforge discard <session-dir>   delete an interrupted recording";
 
 struct Args {
     url: String,
@@ -37,9 +38,47 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args { url, out, headless, duration })
 }
 
+/// Exit code: 0 complete, 3 written but incomplete or untrusted, 1 nothing generated, 2 bad command line.
+fn generate(args: &[String]) -> ExitCode {
+    let (mut dir, mut out, mut allow_recovered, mut bad) = (None, None, false, false);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--allow-recovered" => allow_recovered = true,
+            "--out" => match args.next() {
+                Some(o) => out = Some(PathBuf::from(o)),
+                None => bad = true,
+            },
+            s if s.starts_with("--") || dir.is_some() => bad = true,
+            s => dir = Some(PathBuf::from(s)),
+        }
+    }
+    let Some(dir) = dir.filter(|_| !bad) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match traceforge::generate::generate(&dir, out.as_deref(), allow_recovered) {
+        Ok(w) => {
+            println!("{}", traceforge::generate::summary(&w));
+            match w.generation.status {
+                tf_codegen::Status::Complete => ExitCode::SUCCESS,
+                tf_codegen::Status::Blocked => ExitCode::FAILURE,
+                _ => ExitCode::from(3),
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("generate") {
+        return generate(&argv[1..]);
+    }
     if let [cmd, dir] = argv.as_slice() {
         let dir = std::path::Path::new(dir);
         let done = match cmd.as_str() {
