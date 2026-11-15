@@ -35,6 +35,8 @@ pub enum WarningCode {
     RendererCrashed,
     CrossOriginFrame,
     BodyCopyTimeout,
+    /// A WebSocket was opened. Its frames are not recorded and cannot be replayed.
+    WebSocketNotRecorded,
     UnsupportedFeature,
 }
 
@@ -108,7 +110,10 @@ pub enum BodyState {
     /// Not an API call (document, script, image…): bodies are not recorded.
     NotRecorded,
     SkippedBinary,
+    /// A stream (SSE, NDJSON…): passed straight to the page, never buffered.
     SkippedStreaming,
+    /// A file download: passed straight to the page, never buffered.
+    SkippedDownload,
     TooLarge,
     Unavailable { reason: String },
     /// There was no response to have a body.
@@ -211,6 +216,7 @@ mod tests {
                            Locator::TestId { value: "pw".into(), unique: false }, Locator::Role { role: "textbox".into(), name: "Password".into(), unique: true }],
         }));
         roundtrip(Event::Warning { code: WarningCode::BodyCopyTimeout, detail: "GET /slow".into() });
+        roundtrip(Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: "ws://a.test/ws".into() });
         roundtrip(Event::SessionEnded { reason: EndReason::BrowserUnresponsive });
         for a in [Attribution::Unanalyzed, Attribution::Background, Attribution::PageLoad, Attribution::Unattributed,
                   Attribution::Action { action_seq: 3, confidence: 0.9, basis: Basis::Sync },
@@ -220,7 +226,7 @@ mod tests {
         for (body, completion) in [(BodyState::Unavailable { reason: "timeout".into() }, Completion::CutOffByNavigation),
                                    (BodyState::SkippedStreaming, Completion::OpenAtSessionEnd), (BodyState::NoResponse, Completion::CancelledBeforeResponse),
                                    (BodyState::TooLarge, Completion::Failed { error: "net::ERR_ABORTED".into() }), (BodyState::NotRecorded, Completion::Redirect),
-                                   (BodyState::SkippedBinary, Completion::UnreadByPage)] {
+                                   (BodyState::SkippedBinary, Completion::UnreadByPage), (BodyState::SkippedDownload, Completion::Finished)] {
             roundtrip(Event::Exchange(Exchange { body, completion, ..exchange(Attribution::Unanalyzed) }));
         }
     }

@@ -28,6 +28,40 @@ fn endpoint(e: &Exchange) -> String {
     format!("{} {}", e.method, e.url.split(['?', '#']).next().unwrap_or(""))
 }
 
+/// An API response the page received whose body is not in the recording. A hermetic test generated from
+/// this session could not answer that request, so generation must refuse or flag it, never skip it silently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blocker {
+    pub seq: u64,
+    pub method: String,
+    pub url: String,
+    pub reason: String,
+}
+
+/// Why this exchange has no replayable fixture, or `None` if it has one or needs none.
+pub fn replay_blocker(e: &Exchange) -> Option<String> {
+    // No status, or cut off before the page got anything: the page never saw a response to reproduce.
+    if !is_api(e) || e.status.is_none() || matches!(e.completion, Completion::Redirect | Completion::CancelledBeforeResponse) {
+        return None;
+    }
+    match &e.body {
+        BodyState::Captured => None,
+        BodyState::SkippedStreaming => Some("streaming response: passed through, not recorded".into()),
+        BodyState::SkippedDownload => Some("file download: passed through, not recorded".into()),
+        BodyState::SkippedBinary => Some("binary response: not recorded".into()),
+        BodyState::TooLarge => Some("response larger than the recording limit".into()),
+        BodyState::Unavailable { reason } => Some(format!("body could not be recorded ({reason})")),
+        BodyState::NotRecorded | BodyState::NoResponse => Some("no body recorded".into()),
+    }
+}
+
+pub fn replay_blockers(records: &[Record]) -> Vec<Blocker> {
+    records.iter().filter_map(|r| match &r.event {
+        Event::Exchange(e) => replay_blocker(e).map(|reason| Blocker { seq: r.seq, method: e.method.clone(), url: e.url.clone(), reason }),
+        _ => None,
+    }).collect()
+}
+
 struct Act {
     seq: u64,
     id: u64,
@@ -328,6 +362,40 @@ mod tests {
             e.attribution = manual.clone();
         }
         assert_eq!(b.run()[&r], manual);
+    }
+
+    #[test]
+    fn every_response_without_a_body_is_a_replay_blocker() {
+        let mut b = b();
+        let ok = b.req(10.0, 5.0, "/api/ok", None);
+        let cases = [
+            (BodyState::Unavailable { reason: "timeout".into() }, Completion::Finished, true),
+            (BodyState::Unavailable { reason: "timeout".into() }, Completion::OpenAtSessionEnd, true),
+            (BodyState::SkippedStreaming, Completion::OpenAtSessionEnd, true),
+            (BodyState::SkippedDownload, Completion::Finished, true),
+            (BodyState::SkippedBinary, Completion::Finished, true),
+            (BodyState::TooLarge, Completion::Finished, true),
+            (BodyState::Captured, Completion::UnreadByPage, false),
+            (BodyState::NotRecorded, Completion::Redirect, false),
+            (BodyState::Unavailable { reason: "exchange closed before the copy finished".into() }, Completion::CancelledBeforeResponse, false),
+        ];
+        let mut expected = vec![];
+        for (i, (body, completion, blocks)) in cases.into_iter().enumerate() {
+            let seq = b.req(100.0 + i as f64, 5.0, &format!("/api/case{i}"), None);
+            if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+                (e.body, e.completion) = (body, completion);
+            }
+            if blocks { expected.push(seq); }
+        }
+        // No response at all: nothing to reproduce.
+        let none = b.req(300.0, 5.0, "/api/none", None);
+        if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+            (e.status, e.body, e.completion) = (None, BodyState::NoResponse, Completion::Failed { error: "net::ERR_FAILED".into() });
+        }
+        let got: Vec<u64> = replay_blockers(&b.0).iter().map(|x| x.seq).collect();
+        assert_eq!(got, expected);
+        assert!(!got.contains(&ok) && !got.contains(&none));
+        assert!(replay_blockers(&b.0)[0].reason.contains("timeout"));
     }
 
     #[test]

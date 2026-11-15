@@ -36,6 +36,11 @@ pub struct Outcome {
     pub stale_profiles_removed: usize,
     /// Earlier sessions that were interrupted before finalisation.
     pub quarantined: Vec<PathBuf>,
+    /// API responses the page received whose body is not in the session (redacted URL, reason).
+    /// A test generated from this session would have no fixture for them.
+    pub replay_blockers: Vec<(String, String)>,
+    /// WebSockets opened during the recording. Their traffic is not recorded.
+    pub websockets: usize,
     pub stats: Stats,
 }
 
@@ -95,6 +100,7 @@ where
     let drive = drive(Live { cdp: handle.cdp.clone(), page: handle.page.clone(), browser_pid: handle.browser_pid, session_dir: session_dir.clone() });
     tokio::pin!(drive);
     let (mut driving, mut seq, mut reason, mut failed) = (true, 0u64, EndReason::BrowserCrashed, None);
+    let (mut replay_blockers, mut websockets) = (Vec::new(), 0);
     loop {
         tokio::select! {
             c = events.recv() => {
@@ -104,6 +110,11 @@ where
                 }
                 seq += 1;
                 redact(&mut redactor, &mut event);
+                match &event {
+                    Event::Exchange(e) => if let Some(why) = tf_analyze::replay_blocker(e) { replay_blockers.push((format!("{} {}", e.method, e.url), why)); },
+                    Event::Warning { code: WarningCode::WebSocketNotRecorded, .. } => websockets += 1,
+                    _ => {}
+                }
                 // Redacted before the first byte reaches disk; `append` accepts nothing else.
                 let sealed = redactor.seal(&Record { seq, wall_ms, event });
                 if let Err(e) = writer.append(&sealed) {
@@ -124,5 +135,5 @@ where
     }
     let records = writer.records;
     let session_file = writer.finalize(&mut redactor)?;
-    Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, stats })
+    Ok(Outcome { reason, session_dir, session_file, records, secrets_replaced: redactor.secrets_seen(), stale_profiles_removed, quarantined: earlier, replay_blockers, websockets, stats })
 }

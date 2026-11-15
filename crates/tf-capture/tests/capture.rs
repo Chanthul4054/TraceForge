@@ -168,70 +168,232 @@ async fn regression_every_request_is_recorded_across_navigation_and_reload() {
     assert!(cut > 0, "the scenario should cut requests off");
 }
 
-/// A22: a body that never completes must not block the recorder or any other exchange,
-/// and the stall must be reported promptly.
+// ───────── Body copying with a 30 s limit: the ten required regression tests (R1–R10) ─────────
+
+/// R1: fast ordinary JSON response. Recorded exactly as the page received it, with negligible delay.
 #[tokio::test(flavor = "multi_thread")]
-async fn stalled_body_never_blocks_other_exchanges() {
-    let server = Server::start(4444);
-    let s = Session::start("cap-stall", &server).await;
-    let fired = Instant::now();
-    s.page.eval("void fetch('/api/stall?cause=stall'); 1").await;
-
-    // While the copy of the stalled body is pending, other requests go through at normal speed.
-    let mut slowest = 0f64;
-    for i in 0..5 {
-        let ms = s.page.eval(&format!("(async () => {{ const t = performance.now(); await (await fetch('/api/echo?cause=during{i}')).text(); return performance.now() - t; }})()")).await.as_f64().unwrap();
-        slowest = slowest.max(ms);
-    }
-    assert!(fired.elapsed() < Duration::from_millis(1900), "the probes must run while the copy is still pending");
-
-    let warned = s.wait_event(Duration::from_secs(6), |e| matches!(e, Event::Warning { code: WarningCode::BodyCopyTimeout, .. })).await.expect("stall was never reported");
-    let reported_after = warned.0.duration_since(fired);
-    // The recorder keeps working after the timeout.
-    s.page.eval("fetch('/api/echo?cause=afterstall').then(r => r.text())").await;
-    let copies_left = s.h.cdp.pending();
+async fn r01_fast_json_response_is_captured_exactly() {
+    let server = Server::start(4451);
+    let s = Session::start("r01", &server).await;
+    let r = s.page.eval("(async () => { const t = performance.now(); const text = await (await fetch('/api/echo?cause=fast')).text(); return [performance.now() - t, text]; })()").await;
+    let (ms, text) = (r[0].as_f64().unwrap(), r[1].as_str().unwrap().to_string());
+    s.wait_event(Duration::from_secs(2), |e| matches!(e, Event::Exchange(x) if x.url.contains("cause=fast"))).await.expect("exchange not closed");
     let (log, stats) = s.end().await;
-
-    println!("stalled body: other requests took at most {slowest:.1} ms; stall reported after {} ms; copy timeouts {}", reported_after.as_millis(), stats.copy_timeouts);
-    assert!(slowest < 100.0, "another exchange was delayed {slowest:.1} ms");
-    assert!(reported_after < Duration::from_millis(2500), "{reported_after:?}");
-    assert_eq!(stats.copy_timeouts, 1);
-    assert_eq!(copies_left, 0, "the timed-out copy must not leave a pending call");
     let all = api(&log);
-    let stall = all.iter().find(|e| cause(&e.url) == Some("stall")).expect("stalled exchange must still be recorded at session end");
-    assert_eq!(stall.body, BodyState::Unavailable { reason: "timeout".into() });
-    assert_eq!(stall.res_body, None, "a partial body must not be stored as if it were complete");
-    assert_eq!(stall.completion, Completion::OpenAtSessionEnd);
-    assert_eq!(all.iter().filter(|e| cause(&e.url).is_some_and(|c| c.starts_with("during") || c == "afterstall") && e.body == BodyState::Captured).count(), 6);
+    let e = all.iter().find(|e| cause(&e.url) == Some("fast")).unwrap();
+    println!("R1 fast JSON: page had the full response after {ms:.1} ms");
+    assert_eq!((e.status, &e.body, &e.completion), (Some(200), &BodyState::Captured, &Completion::Finished));
+    assert_eq!(e.res_body.as_deref(), Some(text.as_str()), "the recorded body must be byte-for-byte what the page received");
+    assert_eq!(e.res_headers["content-type"], "application/json");
+    assert!(ms < 100.0 && stats.copy_timeouts == 0);
+    assert!(tf_analyze::replay_blocker(e).is_none());
 }
 
-/// KNOWN LIMIT, asserted so it cannot change unnoticed. With Fetch interception Chrome hands a response to
-/// the page only when its whole body has arrived. A response that takes longer than the copy timeout
-/// reaches the page late and in one piece, and its body is not recorded.
+/// R2: a slow response that completes inside the limit is recorded whole. (At 2 s this body was lost.)
+/// Still true and asserted: the page receives it only once it is complete.
 #[tokio::test(flavor = "multi_thread")]
-async fn known_limit_slow_response_reaches_the_page_only_when_complete_and_is_not_recorded() {
+async fn r02_slow_response_within_the_limit_is_captured_whole() {
     let server = Server::start(4450);
-    let s = Session::start("cap-slow", &server).await;
+    let s = Session::start("r02", &server).await;
     // The server sends headers and half the body at once, the rest 3.5 s later.
     s.page.eval("window.__t0 = performance.now(); void fetch('/api/stall?ms=3500&cause=slow').then(r => { window.__headersAt = performance.now() - window.__t0; return r.text(); }).then(t => { window.__text = t; }); 1").await;
-    tokio::time::sleep(Duration::from_millis(2600)).await; // past the 2 s copy timeout
-    assert!(s.page.eval("window.__headersAt ?? null").await.is_null(), "if this fails, Chrome now releases the response at timeout: revisit D15");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let probe = s.page.eval("(async () => { const t = performance.now(); await (await fetch('/api/echo?cause=probe')).text(); return performance.now() - t; })()").await.as_f64().unwrap();
     s.page.wait_for("window.__text").await;
     let headers_at = s.page.eval("window.__headersAt").await.as_f64().unwrap();
-    let text = s.page.eval("window.__text").await;
     let closed = s.wait_event(Duration::from_secs(3), |e| matches!(e, Event::Exchange(x) if x.url.contains("cause=slow"))).await.expect("slow exchange not recorded");
-    s.end().await;
-    println!("slow response: page received headers after {headers_at:.0} ms (server sent them at ~0 ms); page got the complete body: {text}");
-    assert!(headers_at >= 3400.0);
-    assert_eq!(text, "{\"partial\":1}", "the page still receives the correct, complete response");
+    let (_, stats) = s.end().await;
     let Event::Exchange(e) = &closed.1.event else { unreachable!() };
-    assert_eq!((e.status, &e.completion), (Some(200), &Completion::Finished));
-    assert_eq!(e.body, BodyState::Unavailable { reason: "timeout".into() }, "the body is lost to the recording");
+    println!("R2 slow response: body complete at 3500 ms, page received it at {headers_at:.0} ms, recorded {:?}; an unrelated request meanwhile took {probe:.1} ms", e.body);
+    assert_eq!((e.status, &e.body, &e.completion), (Some(200), &BodyState::Captured, &Completion::Finished));
+    assert_eq!(e.res_body.as_deref(), Some("{\"partial\":1}"));
+    assert!(probe < 100.0, "a slow response delayed an unrelated request by {probe:.1} ms");
+    assert_eq!(stats.copy_timeouts, 0);
+    // Known and unchanged: Chrome hands a paused response to the page only when its body is complete.
+    assert!(headers_at >= 3400.0, "if this fails, Chrome now streams paused responses: revisit D15");
 }
 
-/// A23: a streaming response is passed straight through and never copied.
+/// R3: a response that takes longer than the limit. At 30 s the body is marked unavailable and reported;
+/// the page still gets its (correct, complete) response when the server finishes.
 #[tokio::test(flavor = "multi_thread")]
-async fn streaming_response_is_not_held_or_copied() {
+async fn r03_response_exceeding_the_limit_is_marked_unavailable() {
+    let server = Server::start(4452);
+    let s = Session::start("r03", &server).await;
+    let fired = Instant::now();
+    s.page.eval("void fetch('/api/stall?ms=33000&cause=over').then(r => r.text()).then(t => { window.__text = t; }); 1").await;
+    let warned = s.wait_event(Duration::from_secs(40), |e| matches!(e, Event::Warning { code: WarningCode::BodyCopyTimeout, .. })).await.expect("timeout never reported");
+    let reported = warned.0.duration_since(fired);
+    assert!(s.log.lock().unwrap().iter().all(|(_, c)| !matches!(c.event, Event::SessionEnded { .. })), "a long copy must not look like a hung browser");
+    for _ in 0..400 {
+        if !s.page.eval("window.__text ?? null").await.is_null() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let text = s.page.eval("window.__text ?? null").await;
+    let closed = s.wait_event(Duration::from_secs(3), |e| matches!(e, Event::Exchange(x) if x.url.contains("cause=over"))).await.expect("exchange not recorded");
+    let (log, stats) = s.end().await;
+    let Event::Exchange(e) = &closed.1.event else { unreachable!() };
+    println!("R3 over the limit: reported unavailable after {:.1} s; page then received {text}; recorded {:?} / {:?}", reported.as_secs_f64(), e.body, e.completion);
+    assert!(reported >= Duration::from_millis(29_500) && reported < Duration::from_millis(31_500), "{reported:?}");
+    assert_eq!(text, "{\"partial\":1}", "the page must still receive the complete response");
+    assert_eq!(e.body, BodyState::Unavailable { reason: "timeout".into() });
+    assert_eq!((e.res_body.as_deref(), e.status, &e.completion), (None, Some(200), &Completion::Finished));
+    assert_eq!(stats.copy_timeouts, 1);
+    // The gap is visible to whatever generates a test from this session.
+    let blockers = tf_analyze::replay_blockers(&records(log));
+    assert!(blockers.iter().any(|b| b.url.contains("cause=over") && b.reason.contains("timeout")), "{blockers:?}");
+}
+
+/// R4: a response that never completes. Bounded at 30 s, reported, recording carries on, nothing left waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn r04_response_that_never_completes_is_bounded() {
+    let server = Server::start(4444);
+    let s = Session::start("r04", &server).await;
+    let fired = Instant::now();
+    s.page.eval("void fetch('/api/stall?cause=never'); 1").await;
+    let warned = s.wait_event(Duration::from_secs(40), |e| matches!(e, Event::Warning { code: WarningCode::BodyCopyTimeout, .. })).await.expect("stall was never reported");
+    let reported = warned.0.duration_since(fired);
+    // Still recording normally afterwards.
+    s.page.eval("fetch('/api/echo?cause=afterstall').then(r => r.text())").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pending = s.h.cdp.pending();
+    let still_running = s.log.lock().unwrap().iter().all(|(_, c)| !matches!(c.event, Event::SessionEnded { .. }));
+    let (log, stats) = s.end().await;
+    let all = api(&log);
+    let stall = all.iter().find(|e| cause(&e.url) == Some("never")).expect("the stalled exchange must still be recorded at session end");
+    println!("R4 never completes: reported after {:.1} s; recorded {:?} / {:?}; calls still waiting {pending}", reported.as_secs_f64(), stall.body, stall.completion);
+    assert!(reported >= Duration::from_millis(29_500) && reported < Duration::from_millis(31_500), "{reported:?}");
+    assert!(still_running && pending <= 1, "only a heartbeat may be in flight, not the abandoned copy");
+    assert_eq!(stall.body, BodyState::Unavailable { reason: "timeout".into() });
+    assert_eq!((stall.res_body.as_deref(), &stall.completion), (None, &Completion::OpenAtSessionEnd), "a partial body must not be stored as if it were complete");
+    assert_eq!(stats.copy_timeouts, 1);
+    assert!(all.iter().any(|e| cause(&e.url) == Some("afterstall") && e.body == BodyState::Captured));
+    assert!(tf_analyze::replay_blocker(stall).is_some());
+}
+
+/// R6: NDJSON delivered in several chunks is passed straight through, never buffered.
+#[tokio::test(flavor = "multi_thread")]
+async fn r06_ndjson_stream_is_passed_through() {
+    let server = Server::start(4453);
+    let s = Session::start("r06", &server).await;
+    let r = s.page.eval("(async () => { const rd = (await fetch('/api/ndjson?cause=ndjson')).body.getReader(); const dec = new TextDecoder(); let n = 0, worst = 0, chunks = 0; \
+        for (;;) { const { done, value } = await rd.read(); if (done) break; chunks++; \
+          for (const m of dec.decode(value).matchAll(/\"sent\":(\\d+)/g)) { n++; worst = Math.max(worst, Date.now() - Number(m[1])); } } \
+        return [n, worst, chunks]; })()").await;
+    let (lines, worst, chunks) = (r[0].as_u64().unwrap(), r[1].as_f64().unwrap(), r[2].as_u64().unwrap());
+    let (log, stats) = s.end().await;
+    let all = api(&log);
+    let e = all.iter().find(|e| cause(&e.url) == Some("ndjson")).expect("stream not recorded");
+    println!("R6 NDJSON: {lines} lines in {chunks} chunks, worst delivery delay {worst} ms; recorded {:?}", e.body);
+    assert_eq!(lines, 5);
+    assert!(chunks >= 3, "arrived in {chunks} chunk(s): the stream was buffered");
+    assert!(worst < 50.0, "a line reached the page {worst} ms late");
+    assert_eq!((e.status, &e.body, e.res_body.as_deref()), (Some(200), &BodyState::SkippedStreaming, None));
+    assert_eq!(e.res_headers["content-type"], "application/x-ndjson", "safe metadata is still recorded");
+    assert_eq!(stats.copy_timeouts, 0);
+    assert!(tf_analyze::replay_blocker(e).is_some_and(|r| r.contains("streaming")));
+}
+
+/// R7: a WebSocket works normally and is explicitly flagged as not recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn r07_websocket_is_detected_and_flagged() {
+    let server = Server::start(4454);
+    let s = Session::start("r07", &server).await;
+    s.page.eval("(() => { const ws = new WebSocket('ws://' + location.host + '/ws?room=1'); ws.onmessage = m => { window.__ws = m.data; }; return 1; })()").await;
+    s.page.wait_for("window.__ws").await;
+    let got = s.page.eval("window.__ws").await;
+    let flagged = s.wait_event(Duration::from_secs(2), |e| matches!(e, Event::Warning { code: WarningCode::WebSocketNotRecorded, .. })).await.expect("WebSocket was not flagged");
+    let (log, _) = s.end().await;
+    let Event::Warning { detail, .. } = &flagged.1.event else { unreachable!() };
+    println!("R7 WebSocket: page received {got}; flagged as not recorded: {detail}");
+    assert_eq!(got, "hello from ws", "the socket itself must work untouched");
+    assert!(detail.starts_with("ws://") && detail.contains("/ws?room=1"));
+    assert!(log.iter().all(|c| !matches!(&c.event, Event::Exchange(e) if e.res_body.as_deref().is_some_and(|b| b.contains("hello from ws")))), "frames must not be recorded");
+}
+
+/// R8: a 100 MB download is streamed to the page and never buffered by the recorder.
+#[tokio::test(flavor = "multi_thread")]
+async fn r08_large_download_is_not_buffered() {
+    let server = Server::start(4455);
+    let s = Session::start("r08", &server).await;
+    let peak_before = tf_capture::testkit::memory_mb().1;
+    let r = s.page.eval("(async () => { const t = performance.now(); const rd = (await fetch('/api/download?mb=100&cause=dl')).body.getReader(); let first = 0, bytes = 0; \
+        for (;;) { const { done, value } = await rd.read(); if (done) break; if (!first) first = performance.now() - t; bytes += value.length; } \
+        return [first, performance.now() - t, bytes]; })()").await;
+    let (first, total, bytes) = (r[0].as_f64().unwrap(), r[1].as_f64().unwrap(), r[2].as_u64().unwrap());
+    let grew = tf_capture::testkit::memory_mb().1 - peak_before;
+    let (log, stats) = s.end().await;
+    let all = api(&log);
+    let e = all.iter().find(|e| cause(&e.url) == Some("dl")).expect("download not recorded");
+    println!("R8 download: {} MB, first bytes after {first:.0} ms, done after {total:.0} ms; recorder peak memory grew {grew:.1} MB; recorded {:?}", bytes / 1048576, e.body);
+    assert_eq!(bytes, 100 * 1048576);
+    assert!(first < total / 2.0, "the page saw nothing until the end: the download was held");
+    assert!(grew < 40.0, "recorder memory grew {grew:.1} MB during a 100 MB download");
+    assert_eq!((e.status, &e.body, e.res_body.as_deref()), (Some(200), &BodyState::SkippedDownload, None));
+    assert_eq!(e.res_headers["content-length"], "104857600", "safe metadata is still recorded");
+    // The only copies are for the app's own polling calls: none was started for the download.
+    assert!(stats.copies_started <= all.iter().filter(|e| cause(&e.url) != Some("dl")).count(), "a copy was attempted for the download");
+    assert!(tf_analyze::replay_blocker(e).is_some_and(|r| r.contains("download")));
+}
+
+/// R9: navigation while a body copy is active. The navigation is not held up, the copy is cancelled
+/// (it does not wait out its 30 s), and recording continues on the new page.
+#[tokio::test(flavor = "multi_thread")]
+async fn r09_navigation_during_an_active_body_copy() {
+    let server = Server::start(4456);
+    let s = Session::start("r09", &server).await;
+    s.page.eval("void fetch('/api/stall?ms=20000&cause=navcopy'); 1").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(s.h.cdp.pending() >= 1, "precondition: a copy is in flight");
+    let t = Instant::now();
+    s.after_new_document("location.href = '/page2.html'; 1").await;
+    let nav = t.elapsed();
+    let closed = s.wait_event(Duration::from_secs(2), |e| matches!(e, Event::Exchange(x) if x.url.contains("cause=navcopy"))).await.expect("the cut-off exchange was not recorded");
+    // The browser still answers and the new page is recorded.
+    s.page.click("[data-testid=echo]").await;
+    s.page.wait_for("document.querySelector('[data-testid=out]').textContent.startsWith('echo:')").await;
+    let mut pending = usize::MAX;
+    for _ in 0..40 {
+        pending = s.h.cdp.pending();
+        if pending == 0 { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (log, stats) = s.end().await;
+    let Event::Exchange(e) = &closed.1.event else { unreachable!() };
+    println!("R9 navigation during a copy: navigation took {} ms; exchange recorded {:?} / {:?}; calls left waiting {pending}", nav.as_millis(), e.body, e.completion);
+    assert!(nav < Duration::from_secs(2), "navigation was held up for {nav:?}");
+    assert_eq!(e.completion, Completion::CancelledBeforeResponse);
+    assert!(matches!(e.body, BodyState::Unavailable { .. }) && e.res_body.is_none());
+    assert_eq!(pending, 0, "the cancelled copy must not keep a call waiting");
+    assert_eq!(stats.copy_timeouts, 0, "cancelled, not timed out");
+    assert!(api(&log).iter().any(|e| cause(&e.url) == Some("echo") && e.body == BodyState::Captured));
+    assert!(tf_analyze::replay_blocker(e).is_none(), "the page never received this response, so replay needs no fixture for it");
+}
+
+/// R10: twenty concurrent requests while another response is stalled. None of them waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_concurrent_requests_are_not_blocked_by_a_stalled_one() {
+    let server = Server::start(4457);
+    let s = Session::start("r10", &server).await;
+    s.page.eval("void fetch('/api/stall?cause=stalled'); 1").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = s.page.eval("(async () => { const t = performance.now(); const each = await Promise.all(Array.from({ length: 20 }, async (_, i) => { const t1 = performance.now(); await (await fetch('/api/echo?cause=c' + i)).text(); return performance.now() - t1; })); return [performance.now() - t, Math.max(...each)]; })()").await;
+    let (total, slowest) = (r[0].as_f64().unwrap(), r[1].as_f64().unwrap());
+    let in_flight = s.h.cdp.pending();
+    let (log, stats) = s.end().await;
+    let all = api(&log);
+    let done = all.iter().filter(|e| cause(&e.url).is_some_and(|c| c.starts_with('c')) && e.body == BodyState::Captured).count();
+    let stalled = all.iter().find(|e| cause(&e.url) == Some("stalled")).unwrap();
+    println!("R10 concurrent with one stalled: 20 requests in {total:.0} ms, slowest {slowest:.0} ms; stalled one recorded {:?} / {:?}", stalled.body, stalled.completion);
+    assert_eq!(done, 20);
+    assert!(slowest < 250.0, "a request waited {slowest:.0} ms behind a stalled one");
+    assert!(in_flight >= 1, "the stalled copy should still be in flight, bounded by its timeout");
+    assert_eq!(stats.copy_timeouts, 0);
+    assert!(matches!(stalled.body, BodyState::Unavailable { .. }) && stalled.res_body.is_none() && stalled.completion == Completion::OpenAtSessionEnd);
+}
+
+/// R5 / A23: an SSE response with several events is passed straight through and never copied.
+#[tokio::test(flavor = "multi_thread")]
+async fn r05_sse_stream_is_passed_through() {
     let server = Server::start(4445);
     let s = Session::start("cap-sse", &server).await;
     // Read the stream in the page and measure how late each event arrives (server and page share a clock).

@@ -13,10 +13,14 @@ use std::time::{Duration, Instant};
 use tf_model::*;
 use tokio::sync::{mpsc, oneshot};
 
-pub const BODY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one body copy may take. Past this the body is recorded as unavailable. The page is not
+/// affected either way: Chrome hands it the response when the body is complete (see `copy_body`).
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 /// A response that has been silent this long without `loadingFinished` was not read by the page.
 const UNREAD_SILENCE: Duration = Duration::from_millis(300);
+/// How long a finished body copy waits for its exchange to be announced before it is discarded.
+const ORPHAN_BODY_TTL: Duration = Duration::from_secs(60);
 
 /// An event ready to be redacted and written. Not yet redacted: must not be persisted as is.
 #[derive(Debug, Clone)]
@@ -37,6 +41,9 @@ fn is_binary(mime: &str) -> bool {
     ["image/", "video/", "audio/", "font/", "application/octet-stream", "application/pdf", "application/zip"].iter().any(|m| mime.starts_with(m))
 }
 
+/// Content types that are delivered piece by piece. Copying one would hold every piece until the end.
+const STREAMING: [&str; 5] = ["text/event-stream", "application/x-ndjson", "application/stream+json", "application/jsonl", "multipart/x-mixed-replace"];
+
 /// What to do with a paused response.
 #[derive(Debug, PartialEq)]
 pub enum Plan {
@@ -54,10 +61,13 @@ pub fn plan(status: i64, header: &dyn Fn(&str) -> String) -> Plan {
     }
     let mime = header("content-type").to_ascii_lowercase();
     // Never hold a stream: the page would see nothing until it ended.
-    if mime.starts_with("text/event-stream") {
+    if STREAMING.iter().any(|m| mime.starts_with(m)) {
         return Plan::Skip(BodyState::SkippedStreaming);
     }
-    if is_binary(&mime) || header("content-disposition").to_ascii_lowercase().starts_with("attachment") {
+    if header("content-disposition").to_ascii_lowercase().starts_with("attachment") {
+        return Plan::Skip(BodyState::SkippedDownload);
+    }
+    if is_binary(&mime) {
         return Plan::Skip(BodyState::SkippedBinary);
     }
     if header("content-length").trim().parse::<usize>().is_ok_and(|n| n > MAX_BODY) {
@@ -121,8 +131,10 @@ pub struct Network {
     cdp: Cdp,
     session: String,
     open: HashMap<String, Open>,
-    /// Finished copies waiting for their exchange to close.
-    bodies: HashMap<String, (BodyState, Option<String>)>,
+    /// Finished copies waiting for their exchange to close, with the time they arrived.
+    /// A copy can finish BEFORE `requestWillBeSent` for the same request has been seen: the two come from
+    /// different Chrome processes and their order is not guaranteed. So an unknown id is kept, not dropped.
+    bodies: HashMap<String, (BodyState, Option<String>, Instant)>,
     /// Copies in flight: sending on (or dropping) the channel cancels the copy.
     copying: HashMap<String, oneshot::Sender<()>>,
     extra_req: HashMap<String, Headers>,
@@ -178,7 +190,9 @@ impl Network {
                     rtype: p["type"].as_str().unwrap_or("").into(), wall_ms: wall * 1000.0, offset: wall - mono,
                     req_headers: headers(&r["headers"]), post: r["postData"].as_str().map(String::from), status: None,
                     res_headers: Headers::new(), mime: String::new(), loader: p["loaderId"].as_str().unwrap_or("").into(),
-                    has_response: false, last: Instant::now(), streaming: p["type"] == "EventSource", ended_ms: None,
+                    has_response: false, last: Instant::now(), ended_ms: None,
+                    // If the paused response was seen first and is being passed through, only Chrome's signals close it.
+                    streaming: p["type"] == "EventSource" || self.bodies.get(p["requestId"].as_str().unwrap_or("")).is_some_and(|b| b.1.is_none() && b.0 != BodyState::Captured),
                     issued_by: inherited.0, issued_confirmed: inherited.1,
                 });
             }
@@ -244,12 +258,11 @@ impl Network {
             }
             other => {
                 if let Plan::Skip(state) = other {
-                    if state == BodyState::SkippedStreaming {
-                        if let Some(o) = self.open.get_mut(&network_id) {
-                            o.streaming = true;
-                        }
+                    // Passed through: it may run long with pauses, so only Chrome's own signals close it.
+                    if let Some(o) = self.open.get_mut(&network_id) {
+                        o.streaming = true;
                     }
-                    self.bodies.insert(network_id, (state, None));
+                    self.bodies.insert(network_id, (state, None, Instant::now()));
                 }
                 let _ = self.cdp.notify("Fetch.continueRequest", json!({"requestId": fetch_id}), Some(&self.session));
             }
@@ -263,10 +276,9 @@ impl Network {
             let url = self.open.get(&r.network_id).map(|o| o.url.clone()).unwrap_or_default();
             out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::BodyCopyTimeout, detail: url } });
         }
-        // If the exchange already closed (navigation, stop), the body has nowhere to go.
-        if self.open.contains_key(&r.network_id) {
-            self.bodies.insert(r.network_id, (r.state, r.text));
-        }
+        // Kept even if the exchange is not open: it may not have been announced yet (see `bodies`).
+        // If it already closed, `sweep` discards the leftover.
+        self.bodies.insert(r.network_id, (r.state, r.text, Instant::now()));
     }
 
     /// Close responses the page is not going to finish reading. Call on a timer.
@@ -277,6 +289,9 @@ impl Network {
                 self.close(o, Completion::UnreadByPage, out);
             }
         }
+        // Bodies whose exchange closed before the copy finished, or never appeared: nothing will claim them.
+        let open = &self.open;
+        self.bodies.retain(|id, b| open.contains_key(id) || b.2.elapsed() < ORPHAN_BODY_TTL);
     }
 
     /// The main frame committed a new document: Chrome reports nothing more for the old one's requests.
@@ -312,8 +327,8 @@ impl Network {
         let copied = self.bodies.remove(&o.id);
         let (body, res_body) = if !is_api(&o.rtype) {
             (BodyState::NotRecorded, None)
-        } else if let Some(b) = copied {
-            b
+        } else if let Some((state, text, _)) = copied {
+            (state, text)
         } else if let Some(cancel) = self.copying.remove(&o.id) {
             let _ = cancel.send(());
             (BodyState::Unavailable { reason: "exchange closed before the copy finished".into() }, None)
@@ -384,6 +399,67 @@ mod tests {
         plan(status, &|n: &str| h.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone()).unwrap_or_default())
     }
 
+    fn network() -> Network {
+        // A client connected to nothing: these tests never make a call.
+        let dir = std::env::temp_dir().join(format!("tf-net-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, r) = (std::fs::File::create(dir.join("w")).unwrap(), std::fs::File::open(dir.join("w")).unwrap());
+        let (cdp, _) = Cdp::connect(w, r);
+        Network::new(cdp, "s".into(), mpsc::unbounded_channel().0)
+    }
+    fn will_be_sent(id: &str) -> Value {
+        json!({"requestId": id, "type": "Fetch", "wallTime": 1000.0, "timestamp": 5.0, "loaderId": "L", "request": {"method": "GET", "url": "http://a.test/api/x", "headers": {}}})
+    }
+    fn exchange(out: &[Captured]) -> &Exchange {
+        out.iter().find_map(|c| match &c.event { Event::Exchange(e) => Some(e), _ => None }).expect("an exchange")
+    }
+
+    /// Regression for the 30-minute soak: 3 of 72,040 bodies were lost because the copy finished before
+    /// `requestWillBeSent` had been processed and the body was dropped as belonging to no exchange.
+    #[test]
+    fn body_that_arrives_before_its_request_is_announced_is_kept() {
+        let (mut net, mut out) = (network(), Vec::new());
+        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("{\"ok\":1}".into()) }, &mut out);
+        net.sweep(&mut out); // must not discard it
+        net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
+        net.on_event("Network.responseReceived", &json!({"requestId": "r1", "response": {"status": 200, "headers": {}, "mimeType": "application/json"}}), &mut out);
+        net.on_event("Network.loadingFinished", &json!({"requestId": "r1", "timestamp": 5.01}), &mut out);
+        let e = exchange(&out);
+        assert_eq!((&e.body, e.res_body.as_deref(), &e.completion), (&BodyState::Captured, Some("{\"ok\":1}"), &Completion::Finished));
+        assert!(net.bodies.is_empty(), "the body must be consumed, not left behind");
+    }
+
+    #[test]
+    fn body_in_the_usual_order_is_attached() {
+        let (mut net, mut out) = (network(), Vec::new());
+        net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
+        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("x".into()) }, &mut out);
+        net.on_event("Network.loadingFinished", &json!({"requestId": "r1", "timestamp": 5.01}), &mut out);
+        assert_eq!(exchange(&out).res_body.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn passed_through_response_seen_before_its_request_is_not_closed_by_the_silence_rule() {
+        let (mut net, mut out) = (network(), Vec::new());
+        net.bodies.insert("r1".into(), (BodyState::SkippedStreaming, None, Instant::now()));
+        net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
+        net.on_event("Network.responseReceived", &json!({"requestId": "r1", "response": {"status": 200, "headers": {}, "mimeType": "text/event-stream"}}), &mut out);
+        net.open.get_mut("r1").unwrap().last = Instant::now() - Duration::from_secs(5);
+        net.sweep(&mut out);
+        assert!(out.is_empty(), "a quiet stream is still a stream");
+        net.close_all(&mut out);
+        assert_eq!((&exchange(&out).body, &exchange(&out).completion), (&BodyState::SkippedStreaming, &Completion::OpenAtSessionEnd));
+    }
+
+    #[test]
+    fn body_whose_exchange_never_appears_is_discarded_after_a_while() {
+        let (mut net, mut out) = (network(), Vec::new());
+        net.bodies.insert("gone".into(), (BodyState::Captured, Some("x".into()), Instant::now() - ORPHAN_BODY_TTL - Duration::from_secs(1)));
+        net.bodies.insert("fresh".into(), (BodyState::Captured, Some("y".into()), Instant::now()));
+        net.sweep(&mut out);
+        assert_eq!(net.bodies.keys().collect::<Vec<_>>(), vec!["fresh"]);
+    }
+
     #[test]
     fn plan_for_paused_responses() {
         assert_eq!(p(200, &[("Content-Type", "application/json")]), Plan::Copy);
@@ -393,7 +469,12 @@ mod tests {
         assert_eq!(p(200, &[("content-type", "text/event-stream; charset=utf-8")]), Plan::Skip(BodyState::SkippedStreaming));
         assert_eq!(p(200, &[("Content-Type", "TEXT/EVENT-STREAM")]), Plan::Skip(BodyState::SkippedStreaming));
         assert_eq!(p(200, &[("content-type", "image/png")]), Plan::Skip(BodyState::SkippedBinary));
-        assert_eq!(p(200, &[("content-type", "application/json"), ("content-disposition", "attachment; filename=a.json")]), Plan::Skip(BodyState::SkippedBinary));
+        assert_eq!(p(200, &[("content-type", "application/json"), ("content-disposition", "attachment; filename=a.json")]), Plan::Skip(BodyState::SkippedDownload));
+        assert_eq!(p(200, &[("content-type", "application/octet-stream"), ("content-disposition", "Attachment")]), Plan::Skip(BodyState::SkippedDownload));
+        for mime in ["application/x-ndjson", "application/stream+json; charset=utf-8", "application/jsonl", "multipart/x-mixed-replace; boundary=x"] {
+            assert_eq!(p(200, &[("content-type", mime)]), Plan::Skip(BodyState::SkippedStreaming), "{mime}");
+        }
+        assert_eq!(p(200, &[("content-type", "application/json; charset=utf-8")]), Plan::Copy, "ordinary JSON must still be copied");
         assert_eq!(p(200, &[("content-type", "application/json"), ("content-length", "2097153")]), Plan::Skip(BodyState::TooLarge));
         assert_eq!(p(200, &[("content-type", "application/json"), ("content-length", "2097152")]), Plan::Copy);
         assert_eq!(p(200, &[("content-length", "not a number")]), Plan::Copy);

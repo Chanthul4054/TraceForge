@@ -79,6 +79,15 @@ async fn main() -> ExitCode {
             println!("stopped: {:?}", o.reason);
             println!("{} records, {} API exchanges, body states {:?}", o.records, o.stats.api_closed, o.stats.body_states);
             println!("{} distinct secret values replaced", o.secrets_replaced);
+            if !o.replay_blockers.is_empty() {
+                println!("{} API response(s) were NOT recorded; a test generated from this session cannot replay them:", o.replay_blockers.len());
+                for (what, why) in o.replay_blockers.iter().take(20) {
+                    println!("  {what}: {why}");
+                }
+            }
+            if o.websockets > 0 {
+                println!("{} WebSocket connection(s) were opened; WebSocket traffic is not recorded", o.websockets);
+            }
             println!("session: {}", o.session_file.display());
             println!("Redaction is best effort. Named secrets and random-looking values were replaced; a secret in plain words inside an unnamed field is not detected. Review the session before sharing it.");
             ExitCode::SUCCESS

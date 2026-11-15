@@ -6,11 +6,12 @@
 //! 3. `finalize`: a last pass over the whole session with every secret learned during it.
 //!
 //! The session writer accepts only `Redacted`, which can be built only by `Redactor::seal`.
+use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine;
 use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tf_model::{Action, Exchange, Headers};
 
 /// A serialized record that has passed the redactor. The field is private: there is no other constructor.
@@ -61,12 +62,24 @@ fn entropy(s: &str) -> f64 {
 }
 
 fn looks_opaque(t: &str) -> bool {
-    t.len() >= OPAQUE_MIN_LEN && t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().any(|b| b.is_ascii_alphabetic()) && entropy(t) >= OPAQUE_MIN_ENTROPY
+    if t.len() < OPAQUE_MIN_LEN || !t.bytes().any(|b| b.is_ascii_digit()) || !t.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Hex strings and UUIDs use at most 16 symbols, so their entropy often falls under the threshold
+    // even when fully random. Mixed letters and digits in pure hex is enough.
+    t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') || entropy(t) >= OPAQUE_MIN_ENTROPY
 }
 
 pub struct Redactor {
     ids: HashMap<String, usize>,
-    known: Vec<(String, String)>, // (literal to hunt, placeholder), longest first
+    known: Vec<(String, String)>, // (literal to hunt, placeholder)
+    hunted: HashSet<String>,      // the literals in `known`, so a duplicate check does not scan the list
+    /// One-pass matcher over `known[..indexed]`. The newest few literals (`known[indexed..]`) are searched
+    /// one by one and folded into the matcher in batches, so neither many secrets (a per-secret search made
+    /// a 30-minute session cost most of a CPU core and 400 s to finalise) nor a steady trickle of new ones
+    /// (rebuilding per secret is quadratic) is expensive.
+    matcher: Option<AhoCorasick>,
+    indexed: usize,
     key_re: Regex,
     token_res: Vec<Regex>,
     param_re: Regex,
@@ -87,6 +100,9 @@ impl Redactor {
         Redactor {
             ids: HashMap::new(),
             known: Vec::new(),
+            hunted: HashSet::new(),
+            matcher: None,
+            indexed: 0,
             key_re: r(r"(?i)passw|pwd|secret|token|api[-_]?key|authorization|credential|session[-_]?id|^sid$|cookie|csrf|xsrf|signature|private[-_]?key|ssn|card[-_]?num|cvv|^otp$|^pin$"),
             token_res: vec![
                 r(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), // JWT
@@ -116,28 +132,56 @@ impl Redactor {
         if value.len() >= MIN_TRACK && id == n {
             let js = serde_json::to_string(value).unwrap();
             for v in [value.to_string(), pct(value), b64(value), js[1..js.len() - 1].to_string()] {
-                if !self.known.iter().any(|(k, _)| *k == v) {
-                    self.known.push((v, ph.clone()));
+                if !self.hunted.insert(v.clone()) {
+                    continue;
                 }
+                // The newest literals are replaced before the indexed ones. That order is wrong only if a new
+                // literal sits INSIDE an older one (the older, longer one would be left in pieces), so in that
+                // rare case everything is re-indexed and the matcher's longest-match rule decides.
+                if self.known[..self.indexed].iter().any(|(k, _)| k.contains(v.as_str())) {
+                    self.indexed = 0;
+                    self.matcher = None;
+                }
+                self.known.push((v, ph.clone()));
             }
-            self.known.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         }
         ph
     }
 
-    fn scrub(&self, s: &str) -> String {
+    fn scrub(&mut self, s: &str) -> String {
+        const BATCH: usize = 64;
+        if self.known.len() - self.indexed > BATCH || (self.matcher.is_none() && self.known.len() > BATCH) {
+            // Longest match wins, so a secret that contains another is replaced whole.
+            self.matcher = AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(self.known.iter().map(|(v, _)| v.as_str())).ok();
+            self.indexed = if self.matcher.is_some() { self.known.len() } else { 0 };
+        }
         let mut out = s.to_string();
-        for (v, ph) in &self.known {
+        let mut recent: Vec<&(String, String)> = self.known[self.indexed..].iter().collect();
+        recent.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        for (v, ph) in recent {
             if out.contains(v.as_str()) {
                 out = out.replace(v.as_str(), ph);
             }
         }
-        out
+        match &self.matcher {
+            Some(m) if self.indexed > 0 => {
+                let placeholders: Vec<&str> = self.known[..self.indexed].iter().map(|(_, ph)| ph.as_str()).collect();
+                m.replace_all(&out, &placeholders)
+            }
+            _ => out,
+        }
     }
 
     /// Free text: token shapes, sensitive `name=value` pairs, URL userinfo, unknown high-entropy values,
     /// then every secret already known.
     pub fn text(&mut self, s: &str) -> String {
+        let out = self.text_rules(s);
+        self.scrub(&out)
+    }
+
+    /// The rules of `text` without the final hunt for known secrets. Used inside JSON, where the hunt
+    /// runs once over the whole body instead of once per string.
+    fn text_rules(&mut self, s: &str) -> String {
         let mut out = s.to_string();
         for re in self.token_res.clone() {
             let found: Vec<String> = re.captures_iter(&out).map(|c| c.get(1).unwrap_or(c.get(0).unwrap()).as_str().to_string()).collect();
@@ -160,8 +204,7 @@ impl Redactor {
             .into_owned();
         out = user_re.replace_all(&out, |c: &Captures| format!("://{}:{}@", &c[1], self.ph(&c[2]))).into_owned();
         // Layer 2: conservative default for values nothing above recognised.
-        out = opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned();
-        self.scrub(&out)
+        opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned()
     }
 
     pub fn url(&mut self, u: &str) -> String {
@@ -218,26 +261,31 @@ impl Redactor {
             }
             Value::Array(a) => a.iter_mut().for_each(|x| self.json(x, force)),
             Value::String(s) if force => *v = Value::String(self.ph(s)),
-            Value::String(s) => *v = Value::String(self.body("", s)),
+            Value::String(s) => *v = Value::String(self.body_rules("", s)),
             _ => {}
         }
     }
 
     /// A body, or any string that may itself be JSON, a form, multipart, or plain text.
     pub fn body(&mut self, mime: &str, s: &str) -> String {
+        let out = self.body_rules(mime, s);
+        self.scrub(&out)
+    }
+
+    fn body_rules(&mut self, mime: &str, s: &str) -> String {
         let t = s.trim_start();
         if t.starts_with('{') || t.starts_with('[') {
             if let Ok(mut v) = serde_json::from_str::<Value>(s) {
                 self.json(&mut v, false);
-                return self.scrub(&v.to_string());
+                return v.to_string();
             }
         }
         if mime.contains("multipart") || s.contains("Content-Disposition: form-data") {
             let (re, key_re) = (self.multipart_re.clone(), self.key_re.clone());
             let out = re.replace_all(s, |c: &Captures| if key_re.is_match(&c[2]) { format!("{}{}", &c[1], self.ph(&c[3])) } else { c[0].to_string() }).into_owned();
-            return self.text(&out);
+            return self.text_rules(&out);
         }
-        self.text(s)
+        self.text_rules(s)
     }
 
     /// Redact every field of an exchange in place. Response first: that is where most secrets are first named.
@@ -265,7 +313,7 @@ impl Redactor {
 
     /// Layer 3: rewrite a whole session with every secret learned during it. Run before a session is
     /// finalised or exported. Closes the case where a secret was written before it was first labelled.
-    pub fn finalize(&self, session_text: &str) -> String {
+    pub fn finalize(&mut self, session_text: &str) -> String {
         self.scrub(session_text)
     }
 }
@@ -340,6 +388,44 @@ mod tests {
         assert!(note.contains(LOW));
         assert!(!r.seal(&json!({"note": note, "body": body})).as_str().contains(LOW));
     }
+    #[test] fn a_secret_containing_another_is_replaced_whole() {
+        let mut r = Redactor::new();
+        let (short, long) = ("abcdefgh-inner", "PREFIX-abcdefgh-inner-SUFFIX");
+        r.body("", &json!({"token": short}).to_string());
+        r.body("", &json!({"password": long}).to_string());
+        let out = r.seal(&json!({"note": format!("{long} and {short}")}));
+        assert!(!out.as_str().contains("abcdefgh") && !out.as_str().contains("PREFIX") && !out.as_str().contains("SUFFIX"), "{}", out.as_str());
+    }
+    #[test] fn new_secret_inside_an_older_indexed_one_does_not_leave_the_older_one_in_pieces() {
+        let mut r = Redactor::new();
+        let outer = "OUTER-left-abcdefgh-inner-right-OUTER";
+        r.body("", &json!({"password": outer}).to_string());
+        for i in 0..200 { r.body("", &json!({"password": format!("filler secret number {i:04}")}).to_string()); } // push `outer` into the indexed set
+        r.body("", &json!({"token": "abcdefgh-inner"}).to_string()); // newer, and inside `outer`
+        let out = r.seal(&json!({"note": format!("x {outer} y abcdefgh-inner z")}));
+        assert!(!out.as_str().contains("OUTER") && !out.as_str().contains("left") && !out.as_str().contains("abcdefgh"), "{}", out.as_str());
+    }
+    #[test] fn one_body_with_thousands_of_new_tokens_is_fast() {
+        let ids: Vec<String> = tokens(HEX, 32, 5000, false);
+        let body = json!({"items": ids}).to_string();
+        let mut r = Redactor::new();
+        let started = std::time::Instant::now();
+        let out = r.body("application/json", &body);
+        let took = started.elapsed();
+        assert_eq!(out.matches("{{secret:").count(), ids.len());
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+    #[test] fn thousands_of_known_secrets_are_all_still_removed() {
+        let mut r = Redactor::new();
+        let secrets: Vec<String> = (0..3000).map(|i| format!("low entropy secret number {i:05}")).collect();
+        for s in &secrets { r.body("", &json!({"password": s}).to_string()); }
+        let text = secrets.iter().map(|s| format!("note {s} end")).collect::<Vec<_>>().join("\n");
+        let started = std::time::Instant::now();
+        let out = r.finalize(&text);
+        assert!(secrets.iter().all(|s| !out.contains(s.as_str())));
+        assert_eq!(out.matches("{{secret:").count(), 3000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "scrubbing must not slow down with the number of secrets: {:?}", started.elapsed());
+    }
     #[test] fn placeholders_are_stable() { let mut r = Redactor::new(); let a = r.header("x-api-key", S); let b = r.body("", &json!({"token": S}).to_string()); assert!(b.contains(&a)); }
     #[test] fn sealed_output_is_valid_json() { let mut r = learned(); let s = r.seal(&json!({"a": S, "b": [S, {"c": S}]})); assert!(serde_json::from_str::<Value>(s.as_str()).is_ok()); clean(s.as_str()); }
 
@@ -357,6 +443,37 @@ mod tests {
     #[test] fn opaque_hex_and_uuid() {
         let mut r = Redactor::new();
         for t in ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60"] { let o = r.text(&format!("id {t} end")); assert!(!o.contains(t), "{o}"); }
+    }
+    /// Deterministic pseudo-random tokens, so the measured leak rates are reproducible.
+    fn tokens(alphabet: &[u8], len: usize, n: usize, uuid: bool) -> Vec<String> {
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        (0..n).map(|_| (0..len).map(|i| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let c = alphabet[((x >> 33) % alphabet.len() as u64) as usize] as char;
+            if uuid && [8, 13, 18, 23].contains(&i) { '-' } else { c }
+        }).collect()).collect()
+    }
+    fn leaked(ts: &[String]) -> usize {
+        let mut r = Redactor::new();
+        ts.iter().filter(|t| r.body("", &json!({"data": t}).to_string()).contains(t.as_str())).count()
+    }
+    const HEX: &[u8] = b"0123456789abcdef";
+    const B62: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    #[test] fn opaque_random_hex_and_uuids_never_leak() {
+        // A hex string with no letter at all, or no digit at all, is not recognisable as a token; skip those.
+        let mixed = |v: Vec<String>| v.into_iter().filter(|t| t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().any(|b| b.is_ascii_alphabetic())).collect::<Vec<_>>();
+        assert_eq!(leaked(&tokens(HEX, 36, 2000, true)), 0, "UUIDs");
+        for len in [20, 24, 32, 40, 64] {
+            assert_eq!(leaked(&mixed(tokens(HEX, len, 2000, false))), 0, "hex {len}");
+        }
+    }
+    /// KNOWN GAP, measured: a random token with no digit in it is not recognised.
+    #[test] fn gap_random_token_without_a_digit_leak_rate_is_measured() {
+        let rate = |len| { let t = tokens(B62, len, 5000, false); 100.0 * leaked(&t) as f64 / t.len() as f64 };
+        let (r20, r24, r32) = (rate(20), rate(24), rate(32));
+        println!("unlabelled random base62 tokens not redacted: 20 chars {r20:.2}%, 24 chars {r24:.2}%, 32 chars {r32:.2}%");
+        // The ones that slip are exactly those that happen to contain no digit: (52/62)^length.
+        assert!(r20 > 0.0 && r20 < 4.0 && r24 < 2.5 && r32 < 1.0, "{r20} {r24} {r32}");
     }
     #[test] fn opaque_value_keeps_one_placeholder_everywhere() {
         let mut r = Redactor::new();
@@ -433,8 +550,8 @@ mod tests {
         r.body("", &json!({"password": LOW}).to_string());
         assert!(first.as_str().contains(LOW)); // closed by finalize(); stays open if the recorder dies first
     }
-    // Hex of ASCII text uses few distinct characters, so it falls under the entropy threshold.
-    #[test] fn gap_hex_encoded_copy_of_known_secret() { let mut r = learned(); let hex: String = S.bytes().map(|b| format!("{b:02x}")).collect(); assert!(r.text(&hex).contains(&hex)); }
+    // Was a demonstrated gap until mixed hex strings were treated as random tokens; kept as a protection test.
+    #[test] fn hex_encoded_copy_of_known_secret_is_caught() { let mut r = learned(); let hex: String = S.bytes().map(|b| format!("{b:02x}")).collect(); assert!(!r.text(&hex).contains(&hex)); }
     #[test] fn gap_short_secret_echoed_elsewhere() { let mut r = Redactor::new(); r.body("", r#"{"pin":"4921"}"#); assert!(r.text("your pin 4921").contains("4921")); }
     #[test] fn gap_unlabelled_token_shorter_than_20() { let mut r = Redactor::new(); assert!(r.text("code Xk9mQ2vL7pR4 end").contains("Xk9mQ2vL7pR4")); }
 }

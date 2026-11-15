@@ -9,4 +9,5 @@ tf-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+aho-corasick = "1"
 base64.workspace = true

@@ -262,6 +262,8 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
                             while let Ok(b) = body_rx.try_recv() { net.on_body(b, &mut out); }
                             net.on_navigation(p["frame"]["loaderId"].as_str().unwrap_or(""), &mut out);
                         }
+                        // Frames are not recorded and cannot be replayed: say so instead of staying silent.
+                        "Network.webSocketCreated" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: p["url"].as_str().unwrap_or("").into() } }),
                         "Inspector.targetCrashed" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::RendererCrashed, detail: String::new() } }),
                         // A cross-origin frame is a separate target this session does not see: say so.
                         "Target.targetCreated" if p["targetInfo"]["type"] == "iframe" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::CrossOriginFrame, detail: p["targetInfo"]["url"].as_str().unwrap_or("").into() } }),

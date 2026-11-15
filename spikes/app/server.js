@@ -48,6 +48,19 @@ function api(req, res, u, p, body) {
     const send = () => { res.write(`data: {"n":${n},"sent":${Date.now()}}\n\n`); if (++n < 5) setTimeout(send, 100); else res.end(); };
     return send();
   }
+  if (p === '/api/ndjson') {
+    res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
+    let n = 0;
+    const send = () => { res.write(`{"n":${n},"sent":${Date.now()}}\n`); if (++n < 5) setTimeout(send, 100); else res.end(); };
+    return send();
+  }
+  if (p === '/api/download') { // a file download with a declared length, sent 1 MB at a time
+    const mb = +q.get('mb') || 10, chunk = Buffer.alloc(1048576, 1);
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': mb * 1048576, 'content-disposition': 'attachment; filename="big.bin"' });
+    let i = 0;
+    const send = () => { if (i++ >= mb) return res.end(); res.write(chunk); setTimeout(send, 5); };
+    return send();
+  }
   if (p === '/api/token') return json(res, 200, { id: require('crypto').randomUUID() }); // a fresh unlabelled random value per call
   if (p === '/api/reflect') return json(res, 200, { youSent: body });
   json(res, 404, { error: 'unknown' });
@@ -69,5 +82,12 @@ const handler = (req, res) => {
     res.writeHead(200, { 'content-type': types[path.extname(f)] || 'text/plain', 'cache-control': 'no-store' }); res.end(d);
   });
 };
-http.createServer(handler).listen(port, '127.0.0.1');
-http.createServer(handler).on('error', () => {}).listen(port, '::1');
+// Minimal WebSocket endpoint: completes the handshake and sends one text frame.
+const upgrade = (req, socket) => {
+  const accept = require('crypto').createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const msg = Buffer.from('hello from ws');
+  socket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
+  socket.on('error', () => {});
+};
+for (const host of ['127.0.0.1', '::1']) http.createServer(handler).on('upgrade', upgrade).on('error', () => {}).listen(port, host);
