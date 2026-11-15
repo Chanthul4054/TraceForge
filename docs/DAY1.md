@@ -115,7 +115,7 @@ The per-call budget holds in every run. The page-load budget holds on an idle ma
 | A3–A8 | Replay, locators, attribution accuracy on labelled flows, templating | Outstanding | Days 3–4 |
 | A9 | Zero seeded secrets on disk | **Evidenced** for the session file | 0 hits while recording and after. Generated tests and bundles do not exist yet |
 | A10–A12 | Code safety, no sleeps, unsupported-feature flags | Outstanding | Cross-origin-frame warning has no production test |
-| A13 | +10 ms page load, +2 ms per API call | **Per call: evidenced. Page load: marginal — 7 of 8 idle runs pass (median +9.2 ms); fails on a busy machine** | See "Performance budgets" |
+| A13 | +10 ms page load, +2 ms per API call | **OPEN. Per call: within budget in every run. Page load: marginal — 7 of 8 idle runs pass (median +9.2 ms, outlier +10.4 ms); fails on a busy machine. Not a clean pass; final verification on Day 7** | See "Performance budgets" |
 | A14 | 30-minute soak | **Evidenced** (2 passing runs after 1 failed run), with one reading to note: memory grows slowly with the number of secrets remembered | See "Soak" |
 | A15–A17 | Analysis speed, UI, local API security | Outstanding | Later days |
 | A18 | Crash safety | **Partial** | Killed recorder leaves a readable, quarantined partial file. "Loses under 100 ms of events" not measured |

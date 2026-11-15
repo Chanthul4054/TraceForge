@@ -406,7 +406,24 @@ Each increment is built and tested on its own. An increment is not done until it
 | 4 | `tf-codegen` (Playwright + fixtures + route helper), `tf-verify`, CLI `generate`/`verify` | 5 reference flows each pass 5/5 in mock mode from the CLI, no hand edits |
 | 5 | `tf-server` (REST, WS, auth), React shell, `RecordBar`, `Timeline`, `ExchangeInspector` | Record and inspect a session entirely from the UI; 10k-event session scrolls smoothly |
 | 6 | Editing (`ActionEditor`, re-assign, `AssertionPicker`), `OutputPanel` + `VerifyReport`, `RedactionReport`, bundle export/import | Edit → regenerate → verify loop works; exported bundle imports on a second machine |
-| 7 | Hardening: acceptance suite, 30-minute soak (A14), unsupported-feature flags, Windows binary, README | All §8 criteria measured and recorded, pass or fail |
+| 7 | Hardening: acceptance suite, 30-minute soak (A14), final A13 verification, **isolated `Network.streamResourceContent` investigation (§7.2a)**, unsupported-feature flags, Windows binary, README | All §8 criteria measured and recorded, pass or fail |
+
+### 7.2a Day 7 investigation: `Network.streamResourceContent` *(rev 4)*
+
+Isolated spike under `spikes/`, not in the production crates. The existing Fetch interception is not changed before or for this investigation.
+
+Compare the experimental approach against Fetch interception, same machine, same test app, same harness:
+
+| Dimension | Measure |
+|---|---|
+| Performance | A13 page-load and per-call figures: warmed, cold, and under load |
+| Body completeness | Regression tests for the 66% failure; server counter against recorded bodies |
+| Streaming behaviour | R5, R6 and a stream with an unlisted content type (the known limit) |
+| Navigation handling | R9; bodies of responses read just before navigation |
+| Memory | 30-minute soak, 100 MB download (R8) |
+| Reliability | R1–R10 and the capture suite repeated 10 times; hung-browser test |
+
+Replacement rule: the existing implementation stays unless the alternative shows a measurable improvement **and** no functional or reliability regression on any row above.
 
 ### 7.3 Cut list, in order
 
@@ -458,7 +475,7 @@ Reference set: three open-source apps run locally from pinned commits (a todo SP
 | A10 | Code safety | 100% of generated files parse; injection corpus (200 hostile strings) yields only inert literals | Parser + property test |
 | A11 | No sleeps | 0 `waitForTimeout` in generated code | grep |
 | A12 | Honest failure | Each of 6 unsupported features (WebSocket, cross-origin frame, popup, upload, canvas, service worker) produces a visible flag in a fixture page test | Integration test |
-| A13 | Recorder overhead *(rev 2)* | **At most +10 ms** median page load and **at most +2 ms** per API call, against the same baseline and conditions as SPIKES.md (spike app on localhost, same machine, 30 alternating runs); < 2 ms per action handler | `perf` harness, baseline and capture alternated |
+| A13 | Recorder overhead *(rev 2)* | **At most +10 ms** median page load and **at most +2 ms** per API call, against the same baseline and conditions as SPIKES.md (spike app on localhost, same machine, 30 alternating runs); < 2 ms per action handler. *(rev 4)* **Accepted only when 10 consecutive invocations on an idle machine all pass**; a passing median of one invocation is not acceptance. Every result states whether it is warmed (the budget figure), cold (first load of a fresh browser, reported) or contended (CPU load over 15% or competing work; reported, never used as acceptance). **Status: OPEN, marginal** — 7 of 8 idle invocations passed at `9b05183` (tag `perf-baseline-day1`), outlier +10.4 ms | `perf` harness, baseline and capture alternated |
 | A14 | Recorder resources *(rev 2)* | **30-minute recording** with continuous traffic: < 250 MB working set, no growth trend after warm-up, zero requests lost against the server counter | Soak test, memory sampled every 30 s |
 | A15 | Analysis speed | 5,000-exchange session analysed in < 2 s | Benchmark |
 | A16 | UI responsiveness | 10,000 timeline rows: scroll frames < 16 ms p95, row expand < 100 ms | Browser performance trace |
@@ -506,6 +523,7 @@ Determinism rule: generators take no clock and no random source. Same bundle and
 | 2026-11-15 | All three security gaps to be addressed: final scrub, crash-recovery profile cleanup, conservative handling of unknown values. |
 | 2026-11-15 | Body copying must be concurrent, bounded, cancellable. Attribution must keep uncertainty explicit. |
 | 2026-11-15 | API documentation stays cut. macOS, Linux and Edge are outside the MVP. Budgets: +10 ms page load, +2 ms per API call. |
+| 2026-11-15 | Day 1 accepted; Day 2 approved. A13 stays **open and marginal**, budgets unchanged. `9b05183` (tag `perf-baseline-day1`) is the performance baseline. Capture architecture is not to be changed for the measurement before Day 7. `Network.streamResourceContent` investigation scheduled for Day 7 (§7.2a). Performance results must separate cold, warmed and contended runs; no acceptance on a median alone. |
 
 ### 10.2 Evidence ledger
 
@@ -565,6 +583,7 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | A13 after the rev 3 changes and soak fixes, idle machine | `cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture` | passed; page load +8.8 ms; +0.39 ms per call |
 | 2026-11-15 | **A13 on the final code, busy machine (a game running, CPU 28–45%, baseline 15 ms instead of 10 ms): page load FAILED 4 of 4** | same | page load +11.8 / +15.7 / +14.2 / +14.1 ms; per call +0.68 / +0.83 / +0.71 / +0.65 ms (within budget). Final code not yet measured on an idle machine |
 | 2026-11-15 | **A13 on the final code (`71f1e57`), idle machine (CPU 0–6%, baseline 9.7–9.8 ms), 8 runs: page load passed 7, FAILED 1** | same | page load +10.4 (failed, first run) / +8.6 / +9.2 / +9.9 / +8.8 / +9.2 / +9.2 / +8.8 ms, median +9.2; per call +0.38 to +0.53 ms. Margin under 1 ms: not a robust pass |
+| 2026-11-15 | Budget test now reports warmed, cold and machine load separately (rev 4) | same | 3 idle invocations (CPU 4–8%, 13 other chrome.exe): warmed page load +9.3 / +9.0 / +9.0 ms, p95 added +10.1 / +4.9 / +7.3 ms; per call +0.45 / +0.43 / +0.42 ms; cold first load +15.4 / +1.7 ms (2 samples each, too noisy to conclude). A13 remains OPEN |
 | 2026-11-15 | Full workspace suite on the final code | `cargo test --workspace` | 113 passed, 0 failed, 3 ignored (the two perf tests and one helper) |
 
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).

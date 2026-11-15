@@ -23,6 +23,12 @@ fn p95(v: &[f64]) -> f64 {
     s[((s.len() as f64 * 0.95) as usize).min(s.len() - 1)]
 }
 
+/// What else the machine is doing, so a result can be read as idle or contended: (CPU load %, other chrome.exe processes).
+fn machine_load() -> (f64, usize) {
+    let ps = |cmd: &str| std::process::Command::new("powershell").args(["-NoProfile", "-Command", cmd]).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok()).unwrap_or(-1.0);
+    (ps("(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average"), ps("(Get-Process chrome -ErrorAction SilentlyContinue | Measure-Object).Count") as usize)
+}
+
 /// One page load and one 40-request burst (2.2 MB of JSON); returns (load ms, burst ms) as the page measured them.
 async fn measure(p: &Page, url: &str) -> (f64, f64) {
     p.eval("window.__old = 1").await;
@@ -45,6 +51,8 @@ async fn budgets_page_load_and_per_api_call() {
     let server = Server::start(4481);
     let url = server.url() + "/";
     let (mut bl, mut bb, mut rl, mut rb) = (vec![], vec![], vec![], vec![]);
+    let (mut cold_base, mut cold_rec) = (vec![], vec![]); // first load of each fresh browser
+    let (cpu_before, other_chromes) = machine_load();
     let mut records = 0;
     for round in 0..ROUNDS {
         // Baseline: same Chrome, same flags, nothing attached beyond what is needed to drive the page.
@@ -59,16 +67,20 @@ async fn budgets_page_load_and_per_api_call() {
             base.call("Runtime.enable", json!({})).await.unwrap();
             for i in 0..RUNS + 3 {
                 let (l, b) = measure(&base, &url).await;
+                if i == 0 { cold_base.push(l); }
                 if i >= 3 { bl.push(l); bb.push(b); }
             }
         }
         // Recording: the full production pipeline.
         let out: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
-        let (o2, u) = (out.clone(), url.clone());
+        let cold: Arc<Mutex<Vec<f64>>> = Arc::default();
+        let (o2, c2, u) = (out.clone(), cold.clone(), url.clone());
         let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: url.clone(), data_dir: temp_root(&format!("perf-rec{round}")) }, |live| async move {
             let rec = Page { cdp: live.cdp.clone(), session: live.page.clone() };
             rec.wait_for("document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
             for i in 0..RUNS + 3 {
+                // The recorder's cold load is the one `record` itself made; the page still holds its timing.
+                if i == 0 { c2.lock().unwrap().push(rec.eval("(() => { const n = performance.getEntriesByType('navigation')[0]; return n.loadEventEnd - n.startTime; })()").await.as_f64().unwrap()); }
                 let m = measure(&rec, &u).await;
                 if i >= 3 { o2.lock().unwrap().push(m); }
             }
@@ -77,11 +89,20 @@ async fn budgets_page_load_and_per_api_call() {
         .unwrap();
         records += o.records;
         for (l, b) in out.lock().unwrap().iter() { rl.push(*l); rb.push(*b); }
+        cold_rec.extend(cold.lock().unwrap().iter());
     }
+    let (cpu_after, _) = machine_load();
+    let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    // Contended = something else is competing for CPU. A contended result says nothing about the budget either way.
+    let contended = cpu_before.max(cpu_after) > 15.0;
     let load_delta = median(&rl) - median(&bl);
     let per_call = (median(&rb) - median(&bb)) / 40.0;
     println!("A13 ({} runs each, blocks alternated, {records} records written, release build = {})", bl.len(), !cfg!(debug_assertions));
     println!("  page load   baseline median {:.1} ms (p95 {:.1})   recording median {:.1} ms (p95 {:.1})   added {:.1} ms   budget 10 ms", median(&bl), p95(&bl), median(&rl), p95(&rl), load_delta);
+    println!("  page load p95 added {:.1} ms (reported, not asserted)", p95(&rl) - p95(&bl));
+    println!("  cold (first load of a fresh browser, {} each)   baseline {:.1} ms   recording {:.1} ms   added {:.1} ms (reported, not asserted)", cold_base.len(), avg(&cold_base), avg(&cold_rec), avg(&cold_rec) - avg(&cold_base));
+    println!("  conditions: CPU load {cpu_before:.0}% before, {cpu_after:.0}% after; {other_chromes} other chrome.exe processes; {}", if contended { "CONTENDED: not valid as acceptance evidence" } else { "idle" });
+    println!("  the figures above the cold line are WARMED runs (3 warm-up loads discarded). One passing median is not acceptance: see DESIGN.md A13");
     println!("  40-call burst   baseline median {:.1} ms (p95 {:.1})   recording median {:.1} ms (p95 {:.1})   added {:.2} ms per call   budget 2 ms", median(&bb), p95(&bb), median(&rb), p95(&rb), per_call);
     assert!(load_delta <= 10.0, "page load budget exceeded: +{load_delta:.1} ms");
     assert!(per_call <= 2.0, "per-call budget exceeded: +{per_call:.2} ms");
