@@ -126,7 +126,7 @@ Also: `no_blocker_is_ever_silently_ignored`, `hostile_recorded_text_stays_inside
 
 How the files themselves are checked:
 
-- **Playwright's loader** (`playwright test --list`, version 1.65.1) compiles the spec, helper and config of 11 generated projects and lists one test in each. No browser starts.
+- **Playwright's loader** (`playwright test --list`, version 1.65.1) compiles the spec, helper and config of 13 generated projects (12 built sessions, 1 real recording) and lists one test in each. No browser starts.
 - **The generated route helper** is run in Node on its generated fixtures with a stand-in page (`drive-routes.mjs`): this is where matching, ordering and refusal are asserted.
 - **Not done:** a TypeScript type check (`tsc` is not installed in the repo; the loader checks syntax, not types).
 
@@ -138,7 +138,7 @@ Two test expectations were wrong when first written and were corrected, not rela
 playwright/
   flow.spec.ts
   flow.fixtures.json
-  traceforge-routes.ts        73 lines, no dependency
+  traceforge-routes.ts        64 lines, no dependency
   playwright.config.ts        baseURL = TF_BASE or the recorded origin
   package.json                @playwright/test pinned to the version whose engine checked the locators
   traceforge-report.json
