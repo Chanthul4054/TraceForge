@@ -150,12 +150,117 @@ Commit `aa52468`. Full suite: 144 passed.
 **What this does not solve.** Stated plainly, as asked:
 
 - **The cost is moved, not removed.** A 3,000-row table still takes 374 ms of the page's thread per resolution. It now falls while the pointer rests or after the click, not inside the click. Input that arrives during a resolution waits for it; the wait is recorded per action (`input_delay_ms`).
-- **Speculative work.** An element the pointer rests on is checked whether or not it is then clicked. How much of that work is wasted on a real application is **not measured**.
-- **Fast interactions on pages that react by changing.** With no pause between clicks, 7 to 9 of 20 actions were unresolved. A person pausing 40 ms or more before a click is the case that resolves; automated input often is not.
+- **Speculative work.** An element the pointer rests on is checked whether or not it is then clicked. *(Measured in the follow-up below, section 5.)*
+- **Fast interactions on pages that react by changing.** With no pause between clicks, 7 to 9 of 20 actions were unresolved in the first measurement. *(Root cause and a speed matrix in the follow-up below, section 1.)*
 - **A page that changes continuously** (DOM-driven animation, a ticking clock) keeps invalidating results; re-checks stop after four attempts and actions there will mostly be unresolved. **Not tested.**
-- **What the mutation observer cannot see:** property changes (`value`, `checked`), style-only changes, and changes inside shadow roots other than the target's own. A locator verified across such a change would not be flagged.
-- **Selecting from a `<select>` by keyboard** was verified after the action, not before, in the action test. I did not find out why the earlier check was not used.
+- **What the mutation observer cannot see:** property changes (`value`, `checked`), style-only changes, and changes inside shadow roots other than the target's own. *(Mostly closed in the follow-up below, section 2; two boundaries remain and are pinned by tests.)*
+- **Selecting from a `<select>` by keyboard** was verified after the action, not before, in the action test. *(Explained in the follow-up below, section 3: an artifact of how the test gave focus.)*
 - When several actions are fired by one script, the handler time recorded for all but the last excludes the cost of sending its own report (the complete figure arrives too late to attach).
+
+## Follow-up: locator reliability investigation
+
+No architecture change. Per-action handler limit (A29, 2 ms) kept; the Playwright engine is still the only thing that verifies a locator; nothing is guessed or retargeted. Full suite: 154 passed. A13 stays OPEN. Day 3 not started.
+
+"Checked ahead" below means the locator was resolved before the action, while the pointer was on the element or focus was in it.
+
+### 1. Rapid interaction
+
+**Root cause of the 13/20 and 11/20 results.** Not queue saturation: the queue never held more than one job. Each unresolved action has one of two recorded causes (`Action.ahead`, new), both ending in "the page changed before the target could be verified":
+
+- *"the check ahead had not run yet"*: the check is posted at pointer-down and the click arrives about 1 ms later. With every core busy (those runs shared the machine with the parallel test suite) the check's task lost that race.
+- *"checked ahead, but the page changed since"*: the previous click's handler changed the page, which correctly threw the result away, and the re-check lost the same race.
+
+In both cases the click's own handler then changes the page, so the check after the action cannot vouch for the page as it was. So: delayed by scheduling, then invalidated by mutation. Never refused by the queue.
+
+**Speed matrix** (20 pointer clicks, page changes on every click, idle machine; lead = pointer arrives before press, hold = press to release):
+
+| Configuration | lead 0, hold 0 | any row with lead ≥ 20 ms or hold ≥ 20 ms |
+|---|---|---|
+| Check ahead, pointer must rest 40 ms (current) | 19 of 20 | 20 of 20 (7 rows) |
+| Check ahead, no rest | 20 of 20 | 20 of 20 |
+| No check ahead | 0 of 20 | 0 of 20 |
+
+Same burst, zero pauses, all 24 hardware threads busy, 4 runs each: current setting 79 of 80 (an earlier set gave 73 of 80); no rest 80 of 80.
+
+**Scripted clicks** (`element.click()`, no pointer, no focus): on a page that changes on click, 0 of 20 with or without checking ahead, each with the cause "no pointer or focus signalled this element". On a page that does not change, 20 of 20.
+
+**Does checking ahead reduce unresolved actions?** Yes, and it is the whole effect: on a page that reacts to a click by changing, 0 of 20 without it at every speed, 19 to 20 of 20 with it.
+
+**Can scheduling prioritise likely actions without adding handler latency?** Two things were tried. Posting the pointer-down check as a `user-blocking` task: 76 of 80 against 73 of 80, no reliable gain, removed. Starting the check when the pointer arrives instead of after a 40 ms rest: closes the machine-speed gap under contention, but costs 2.5 to 4 times the work when the pointer sweeps across elements (section 5). Handler time is unaffected either way (0.2 to 0.8 ms). **Kept at 40 ms**: a person's click is 20 of 20 already, and the case it would fix is automated input at machine speed on a saturated CPU.
+
+### 2. Mutation detection
+
+A locator checked ahead is now discarded, and a check after the action refused, when any of these happened in between:
+
+| Change | How it is detected | Test |
+|---|---|---|
+| Input `value` set by a script | property compared at the action (the action's own typed value is exempt) | `input_value_property_changes` |
+| `checked` set by a script (checkbox, radio) | property compared (the click's own flip is exempt) | `checkbox_and_radio_checked_property_changes` |
+| Style sheet added, removed, disabled, or a rule added or removed | sheet and rule counts compared at the action | `style_only_changes` |
+| Inline style or class change | already a mutation record | `style_only_changes` |
+| Change inside any open shadow root on the page | all open roots are found and watched when a check runs | `open_shadow_dom_mutations_and_host_changes` |
+| Attribute change on a shadow host | mutation record | same |
+
+Conservative rule added: if the page has an open shadow root that was not being watched when an action happened, a check after the action is refused ("a shadow root on the page was not being watched"). Cost: on pages built from web components, an action that was not checked ahead is unresolved.
+
+**Boundaries that remain**, each pinned by a test that fails if it is ever closed:
+
+- **A declaration edited inside an existing rule** (`rule.style.display = ...`). Nothing reports it. `gap_style_edit_inside_a_rule_on_another_element_is_not_detected`: a hidden look-alike revealed this way leaves a verified locator that matches two elements. The same applies to changes driven by pseudo-classes, media queries and animations.
+- **A shadow root attached after the check.** `gap_shadow_root_attached_after_the_check_is_not_detected`.
+
+Both would need the page to be examined inside the event handler. That was tried for visibility (`checkVisibility`) and measured at **10.6 ms in one handler** on a 300-row page, because it forces a style recalculation; it was removed to keep A29. Affected actions cannot be identified without that read, so they cannot be marked unresolved either. Day 4 replay verification is what catches a locator that is wrong for either reason.
+
+### 3. Keyboard `<select>` anomaly
+
+Cause: the test, not the recorder. The test called `focus()` from a script. In a window that does not have focus (`document.hasFocus()` is false) that fires no `focusin`, so the recorder had nothing to check ahead. The first key press then focuses the page, and the sequence is `focusin`, `keydown`, `input`, `change` with nothing in between.
+
+Correct sequence when focus arrives as a person's does: `focusin` (on Tab or click), a pause, then `keydown`, `input`, `change`. The select is then verified **before** the action.
+
+`keyboard_select_event_sequence` asserts both sequences and both outcomes. The action test now reaches the select with Tab and asserts "before".
+
+### 4. Queue saturation
+
+- Every refused action is in the session as an action with `Unresolved { reason: "too many actions were waiting for a locator" }` plus a `locator_unverified` warning. Asserted: 131 clicks counted by the page, 131 actions in the session, none pending.
+- Oldest first: the 64 places went to the earliest actions; no later action is served ahead of a refused one. Asserted.
+- A generated test cannot skip them silently: `tf_analyze::step_blockers` lists every action without a verified locator and every interaction the recorder saw but does not record. The generator (Day 3) must stop on or flag each entry. Unit-tested, including "verified" with no usable locator.
+- Memory: the queue is capped at 64. **Found and fixed:** the set of checked elements was unbounded on a page that never changes. Now capped at 256, oldest forgotten first. `memory_held_in_the_page_is_bounded`: 600 different elements clicked, 256 remembered, and a forgotten one is re-checked correctly.
+
+### 5. Cost of checking ahead
+
+Now counted per session (`Stats.speculative_checks`, `speculative_ms`, `speculative_unused`).
+
+300 look-alike rows (about 12 to 20 ms per check). The pointer passes over 20 buttons, then 3 are clicked at a person's pace:
+
+| Pointer rest before a check | Dwell per button | Checks | Engine time | Never used | Clicks verified |
+|---|---|---|---|---|---|
+| 40 ms (current) | 5 ms | 6 | 119 ms | 2 | 3 of 3 |
+| 40 ms | 25 ms | 8 | 143 ms | 4 | 3 of 3 |
+| 40 ms | 80 ms | 23 | 279 ms | 19 | 3 of 3 |
+| none | any | 23 | 268 to 273 ms | 19 | 3 of 3 |
+| no checking ahead | any | 0 | 0 | 0 | **0 of 3** |
+
+- Page load: no effect. Nothing is checked and the engine is not even loaded until the first pointer or focus signal. Budgets, 3 idle runs: page load +9.8 / +9.6 / +9.3 ms, per call +0.44 / +0.43 / +0.42 ms.
+- Interaction: input held up by a running check at most 2.6 ms in these runs; handlers at most 1.0 ms.
+- Worst case is a slow sweep over many expensive elements: 19 of 23 checks wasted, 279 ms of the page's thread over 1.8 s.
+
+The evidence supports keeping it: it is the difference between 0 and all actions verified on pages that react to clicks.
+
+### Recommendations
+
+1. Keep checking ahead, with the 40 ms rest.
+2. Day 3 generator must call `step_blockers` and refuse or flag, never skip.
+3. Treat scripted clicks on reactive pages as unresolved by design; the reason is recorded.
+4. Leave the two style and shadow-root boundaries to Day 4 replay verification, and list them as limitations in the README.
+5. Measure on a real web-component application before deciding whether the shadow-root rule is too conservative.
+
+### Not done
+
+- No real application measured: every figure is from fixtures.
+- A page that changes continuously is still untested.
+- A13: ten consecutive idle runs still not done (3 of 3 here, margin 0.2 to 0.7 ms).
+- Tables are single runs per cell except the contention rows (4 each).
+
+Reproduce the tables: `cargo test -p tf-capture --test investigate -- --ignored --nocapture --test-threads=1`.
 
 ## Limitations (new or changed on Day 2)
 

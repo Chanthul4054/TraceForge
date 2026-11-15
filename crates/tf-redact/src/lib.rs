@@ -333,6 +333,7 @@ impl Redactor {
     pub fn action(&mut self, a: &mut Action) {
         a.value = if a.secret { None } else { a.value.take().map(|v| self.text(&v)) };
         a.url = self.url(&a.url);
+        a.ahead = self.text(&a.ahead); // may name an element of the page
         if let Some(t) = &mut a.target {
             t.text = self.text(&t.text);
             for v in t.attrs.values_mut() {

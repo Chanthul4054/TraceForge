@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tf_capture::browser::chrome_path;
-use tf_capture::capture::{start, Handle, Options};
+use tf_capture::capture::{start, Handle, Options, Resolver};
 use tf_capture::network::{Captured, Stats};
 use tf_capture::testkit::{temp_root, Page, Server};
 use tf_model::*;
@@ -25,8 +25,11 @@ pub struct Session {
 
 impl Session {
     pub async fn start(name: &str, server: &Server) -> Session {
+        Self::start_with(name, server, Resolver::default()).await
+    }
+    pub async fn start_with(name: &str, server: &Server, resolver: Resolver) -> Session {
         let _gate = GATE.acquire().await.unwrap();
-        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name), limits: Default::default() }).await.unwrap();
+        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name), limits: Default::default(), resolver }).await.unwrap();
         let (_, closed) = tokio::sync::mpsc::channel(1);
         let mut events = std::mem::replace(&mut h.events, closed);
         let log: Log = Arc::default();

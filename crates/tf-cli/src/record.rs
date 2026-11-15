@@ -88,7 +88,7 @@ where
 
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let session_dir = sessions.join(format!("{stamp}-{}", std::process::id()));
-    let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles, limits: opts.limits }).await.map_err(RecordError::Start)?;
+    let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles, limits: opts.limits, resolver: Default::default() }).await.map_err(RecordError::Start)?;
     let id = session_dir.file_name().expect("session directory has a name").to_string_lossy().into_owned();
     let mut writer = store.create(&id).map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut redactor = Redactor::new();

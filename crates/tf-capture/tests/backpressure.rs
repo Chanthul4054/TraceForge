@@ -28,7 +28,7 @@ struct Rig {
 impl Rig {
     async fn start(name: &str, server: &Server, limits: Limits) -> Rig {
         let _gate = GATE.acquire().await.unwrap();
-        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name), limits }).await.unwrap();
+        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name), limits, resolver: Default::default() }).await.unwrap();
         let (_, closed) = tokio::sync::mpsc::channel(1);
         let mut events = std::mem::replace(&mut h.events, closed);
         let (paused, delay_ms, log) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));

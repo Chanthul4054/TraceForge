@@ -6,6 +6,8 @@
 //! has a locator verified against the page as it was at the action, for ITS target, or says it is unresolved.
 mod common;
 use common::{assert_handlers_within_budget, settled, Session};
+use serde_json::json;
+use tf_capture::capture::Resolver;
 use std::time::{Duration, Instant};
 use tf_capture::testkit::Server;
 use tf_model::*;
@@ -57,6 +59,9 @@ async fn rapid_consecutive_clicks_keep_order_and_never_borrow_a_locator() {
     let actions = s.actions(20).await;
     let (log, stats) = s.end().await;
     println!("rapid clicks: 20 actions; {}; slowest capturing handler {:.2} ms; longest wait in the resolver's queue {:.1} ms", tally(&actions), stats.capture_ms_max, stats.locator_queue_ms_max);
+    for a in actions.iter().filter(|a| !reason(a).is_empty()) {
+        println!("  action {:>2} ({}): not ready because {}; then {}", a.id, test_id(a), a.ahead, reason(a));
+    }
     assert_eq!(actions.iter().map(test_id).collect::<Vec<_>>(), (0..20).map(|i| if i % 2 == 0 { "a" } else { "b" }).collect::<Vec<_>>(), "every click, in order");
     for a in &actions {
         assert_no_guess(a, |code| code == format!("getByTestId('{}')", test_id(a)));
@@ -145,7 +150,7 @@ async fn target_removed_before_verification() {
 async fn high_volume_interactions_while_the_resolver_is_busy() {
     let server = Server::start(4494);
     let s = Session::start("res-busy", &server).await;
-    install(&s, "", "document.body.innerHTML = '<table>' + Array.from({length: 300}, (_, i) => `<tr><td>Row ${i}</td><td><button>Delete</button></td></tr>`).join('') + '</table>'").await;
+    install(&s, "", "document.body.innerHTML = '<table>' + Array.from({length: 300}, (_, i) => `<tr><td>Row ${i}</td><td><button>Delete</button></td></tr>`).join('') + '</table>'; window.__clicks = 0; document.addEventListener('click', () => { window.__clicks++; }, true)").await;
     s.page.eval("(() => { const b = document.querySelectorAll('button'); for (let i = 0; i < 30; i++) b[i * 10].click(); return 1; })()").await;
     // A real click while those 30 checks are queued: it has to wait for the page's thread like any input.
     let (x, y) = s.page.centre_of("tr:nth-child(6) button").await;
@@ -176,7 +181,15 @@ async fn high_volume_interactions_while_the_resolver_is_busy() {
     for (i, a) in flood.iter().enumerate() {
         assert_no_guess(a, row(i));
     }
+    // Oldest first: the queue went to the earlier actions, and no later action was served ahead of a refused one.
+    let first_refused = flood.iter().position(|a| reason(a).contains("too many")).unwrap();
+    assert!(flood[first_refused..].iter().all(|a| !matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::AfterAction, .. })), "a later action took a place in the queue");
+    // What the page saw is what the session holds: 131 clicks, 131 actions, every one settled.
+    assert_eq!(s.page.eval("window.__clicks").await, json!(131));
+    assert_eq!(s.page.eval_recorder("globalThis.__tfSizes().jobs").await, Some(json!(0)));
     let (log, stats) = s.end().await;
+    assert_eq!(settled(&log).len(), 131);
+    assert!(settled(&log).iter().all(|a| a.resolution != Resolution::Pending));
     assert_eq!(log.iter().filter(|c| matches!(c.event, Event::Warning { code: WarningCode::LocatorUnverified, .. })).count(), overflow, "each refused action is reported in the session");
     assert_handlers_within_budget(&all, &stats);
 }
@@ -203,4 +216,69 @@ async fn cancellation_and_shutdown_with_pending_locator_work() {
     assert!(matches!(log.last().unwrap().event, Event::SessionEnded { reason: EndReason::Stopped }), "the end marker is last");
     assert!(took < Duration::from_secs(15), "{took:?}");
     assert_handlers_within_budget(&actions, &stats);
+}
+
+/// What the recorder holds in the page stays bounded however long a page that never changes is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_held_in_the_page_is_bounded() {
+    let server = Server::start(4507);
+    let s = Session::start("res-bound", &server).await;
+    install(&s, "", "document.body.innerHTML = Array.from({length: 600}, (_, i) => `<button>B${i}</button>`).join(' ')").await;
+    for batch in 0..10 {
+        s.page.eval(&format!("(() => {{ const b = document.querySelectorAll('button'); for (let i = 0; i < 60; i++) b[{batch} * 60 + i].click(); return 1; }})()")).await;
+        s.page.settle().await;
+    }
+    let actions = s.actions(600).await;
+    let sizes = s.page.eval_recorder("globalThis.__tfSizes()").await.unwrap();
+    println!("600 different elements clicked on a page that never changes: the recorder remembers {sizes}");
+    assert!(actions.iter().all(|a| a.locator().is_some()), "{}", tally(&actions));
+    assert_eq!((sizes["cache"].as_u64(), sizes["jobs"].as_u64()), (Some(256), Some(0)));
+    // The oldest was forgotten, not kept wrongly: clicking it again is checked again, for the right element.
+    s.page.eval("document.querySelector('button').click(); 1").await;
+    let again = s.actions(601).await.pop().unwrap();
+    assert!(matches!(again.resolution, Resolution::Verified { when: ResolvedWhen::AfterAction, .. }) && again.locator().unwrap().code == "getByRole('button', { name: 'B0' })", "{:?} {:?}", again.resolution, again.locator());
+    let (log, stats) = s.end().await;
+    assert_handlers_within_budget(&settled(&log), &stats);
+}
+
+/// What the investigation measured (DAY2.md), pinned: twenty clicks on a page that changes on every click.
+/// Made with a pointer at a person's pace, every one is verified before it happens. Without checking ahead, or
+/// made by a script with no pointer at all, none can be verified, and every one says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn pointer_clicks_are_verified_ahead_and_scripted_ones_say_why_not() {
+    let server = Server::start(4508);
+    const PAGE: &str = r#"<button data-testid="a">One</button> <button data-testid="b">Two</button> <p id="n">0</p>"#;
+    const CHANGES: &str = "let n = 0; for (const b of document.querySelectorAll('button')) b.addEventListener('click', () => { document.getElementById('n').textContent = ++n; })";
+    for (label, resolver, pointer) in [("pointer, checking ahead", Resolver::default(), true), ("pointer, not checking ahead", Resolver { speculate: false, rest_ms: 40 }, true), ("script, checking ahead", Resolver::default(), false)] {
+        let s = Session::start_with("res-paced", &server, resolver).await;
+        install(&s, PAGE, CHANGES).await;
+        let (a, b) = (s.page.centre_of("[data-testid=a]").await, s.page.centre_of("[data-testid=b]").await);
+        for i in 0..20 {
+            if !pointer {
+                s.page.eval(&format!("document.querySelectorAll('button')[{}].click(); 1", i % 2)).await;
+                continue;
+            }
+            let (x, y) = if i % 2 == 0 { a } else { b };
+            for (kind, pause) in [("mouseMoved", 60), ("mousePressed", 80), ("mouseReleased", 0)] {
+                s.page.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" { "none" } else { "left" }, "clickCount": if kind == "mouseMoved" { 0 } else { 1 }})).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+        }
+        let actions = s.actions(20).await;
+        let (log, stats) = s.end().await;
+        println!("{label:<28} {}; checks ahead {} ({:.0} ms), unused {}", tally(&actions), stats.speculative_checks, stats.speculative_ms, stats.speculative_unused);
+        assert_eq!(actions.len(), 20);
+        for a in &actions {
+            assert_no_guess(a, |code| code == format!("getByTestId('{}')", test_id(a)));
+        }
+        let unverified = log.iter().filter(|c| matches!(c.event, Event::Warning { code: WarningCode::LocatorUnverified, .. })).count();
+        if pointer && resolver.speculate {
+            assert!(actions.iter().all(|a| matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::BeforeAction, .. })), "{}", tally(&actions));
+        } else {
+            let why = if pointer { "checking ahead is switched off" } else { "no pointer or focus signalled this element" };
+            assert!(actions.iter().all(|a| !reason(a).is_empty() && a.ahead == why), "{} {:?}", tally(&actions), actions.iter().map(|a| &a.ahead).collect::<Vec<_>>());
+            assert_eq!((unverified, stats.speculative_checks), (20, if pointer { 0 } else { stats.speculative_checks }), "each one is reported in the session");
+        }
+        assert_handlers_within_budget(&actions, &stats);
+    }
 }

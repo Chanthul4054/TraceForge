@@ -62,6 +62,22 @@ pub fn replay_blockers(records: &[Record]) -> Vec<Blocker> {
     }).collect()
 }
 
+/// Every recorded step a generated test could not perform as recorded, as (record seq, reason): an action with
+/// no verified locator (unresolved, or never settled), and an interaction the recorder saw but does not record.
+/// Generation must stop or mark each of these for a person; a test that left them out would pass while
+/// doing something other than what was recorded.
+pub fn step_blockers(records: &[Record]) -> Vec<(u64, String)> {
+    records.iter().filter_map(|r| match &r.event {
+        Event::Action(a) if a.locator().is_none() => Some((r.seq, match &a.resolution {
+            Resolution::Unresolved { reason } => format!("{:?} has no verified locator: {reason}", a.action),
+            Resolution::Pending => format!("{:?} has no verified locator: it was never checked", a.action),
+            Resolution::Verified { .. } => format!("{:?} has no verified locator", a.action),
+        })),
+        Event::Warning { code: WarningCode::UnsupportedFeature, detail } => Some((r.seq, format!("not recorded: {detail}"))),
+        _ => None,
+    }).collect()
+}
+
 struct Act {
     seq: u64,
     id: u64,
@@ -396,6 +412,34 @@ mod tests {
         assert_eq!(got, expected);
         assert!(!got.contains(&ok) && !got.contains(&none));
         assert!(replay_blockers(&b.0)[0].reason.contains("timeout"));
+    }
+
+    #[test]
+    fn every_step_without_a_verified_locator_blocks_generation() {
+        let mut b = b();
+        let good = Locator { kind: LocatorKind::Preferred, selector: "s".into(), code: "getByRole('button')".into(), matches: 1, hits_target: true };
+        let verified = Resolution::Verified { when: ResolvedWhen::AfterAction, resolve_ms: 1.0, queued_ms: 1.0 };
+        let cases = [
+            (verified.clone(), vec![good.clone()], false),
+            (Resolution::Unresolved { reason: "too many actions were waiting for a locator".into() }, vec![], true),
+            (Resolution::Pending, vec![], true),
+            (Resolution::Pending, vec![good.clone()], true), // a locator that was never confirmed is not usable
+            (verified.clone(), vec![Locator { matches: 2, ..good.clone() }], true),
+            (verified, vec![], true), // e.g. its locator quoted a secret and was redacted
+        ];
+        let mut expected = vec![];
+        for (i, (resolution, locators, blocks)) in cases.into_iter().enumerate() {
+            let seq = b.click(1000.0 + i as f64);
+            if let Event::Action(a) = &mut b.0.last_mut().unwrap().event {
+                (a.resolution, a.locators) = (resolution, locators);
+            }
+            if blocks { expected.push(seq); }
+        }
+        expected.push(b.push(2000.0, Event::Warning { code: WarningCode::UnsupportedFeature, detail: "file upload".into() }));
+        b.push(2001.0, Event::Warning { code: WarningCode::LocatorSlow, detail: "slow".into() });
+        let got = step_blockers(&b.0);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), expected);
+        assert!(got[0].1.contains("too many actions"), "{}", got[0].1);
     }
 
     #[test]

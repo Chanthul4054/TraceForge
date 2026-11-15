@@ -40,6 +40,22 @@ pub struct Options {
     pub url: String,
     pub profiles_root: PathBuf,
     pub limits: Limits,
+    pub resolver: Resolver,
+}
+
+/// How the page-side locator resolver behaves. The defaults are the ones the evidence in DAY2.md supports;
+/// the switches exist so that the evidence can be reproduced.
+#[derive(Debug, Clone, Copy)]
+pub struct Resolver {
+    /// Check an element's locator ahead of the action when the pointer rests on it or focus enters it.
+    pub speculate: bool,
+    /// How long the pointer must rest on an element before it is checked ahead.
+    pub rest_ms: u32,
+}
+impl Default for Resolver {
+    fn default() -> Self {
+        Resolver { speculate: true, rest_ms: 40 }
+    }
 }
 
 /// Bounds on what the recorder holds in memory. Every queue is bounded. A full queue makes the stage before it
@@ -132,7 +148,7 @@ pub async fn start(opts: Options) -> Result<Handle, StartError> {
             {"urlPattern": "*", "resourceType": "XHR", "requestStage": "Response"},
             {"urlPattern": "*", "resourceType": "Fetch", "requestStage": "Response"}]})),
         ("Runtime.addBinding", json!({"name": "__tf", "executionContextName": WORLD})),
-        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": RECORDER_JS, "worldName": WORLD})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": format!("globalThis.__tfConfig = {};\n{RECORDER_JS}", json!({"speculate": opts.resolver.speculate, "rest_ms": opts.resolver.rest_ms})), "worldName": WORLD})),
     ] {
         cdp.call(method, params, s).await?;
     }
@@ -184,6 +200,14 @@ struct PageMessage {
     resolve_ms: f64,
     #[serde(default)]
     queued_ms: f64,
+    #[serde(default)]
+    ahead: String,
+    #[serde(default)]
+    runs: u64,
+    #[serde(default)]
+    ms: f64,
+    #[serde(default)]
+    unused: u64,
     #[serde(default)]
     delay_ms: f64,
     #[serde(default)]
@@ -335,7 +359,7 @@ impl Actions {
                     action: Action {
                         id: self.next_id,
                         action: kind,
-                        target: msg.target, locators, resolution, capture_ms: msg.capture_ms.map(|v| finite(v) as f32), input_delay_ms: finite(msg.delay_ms) as f32,
+                        target: msg.target, ahead: msg.ahead.chars().take(160).collect(), locators, resolution, capture_ms: msg.capture_ms.map(|v| finite(v) as f32), input_delay_ms: finite(msg.delay_ms) as f32,
                         // Enforced here as well as in the page and the redactor.
                         value: match kind {
                             ActionKind::Fill | ActionKind::Select if !msg.secret => msg.value,
@@ -345,6 +369,12 @@ impl Actions {
                         secret: msg.secret, field_name: msg.name, url: msg.url, top_frame: msg.top,
                     },
                 });
+            }
+            // Accounting of locator checks made ahead of actions.
+            "spec" => {
+                net.stats.speculative_checks += msg.runs as usize;
+                net.stats.speculative_ms += finite(msg.ms);
+                net.stats.speculative_unused += msg.unused as usize;
             }
             // The result for an action that was reported without one.
             "locators" => {

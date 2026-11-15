@@ -157,19 +157,21 @@ impl Page {
     /// waiting or running: what a person's pause before the next action amounts to.
     pub async fn settle(&self) {
         for _ in 0..400 {
-            let ready = async {
-                let frame = self.call("Page.getFrameTree", json!({})).await.ok()?["frameTree"]["frame"]["id"].clone();
-                // Same name as the recorder's world: Chrome returns that world, not a new one.
-                let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "__tf"})).await.ok()?;
-                let r = self.call("Runtime.evaluate", json!({"contextId": world["executionContextId"], "expression": "!!(globalThis.__tfIdle && globalThis.__tfIdle())", "returnByValue": true})).await.ok()?;
-                (r["result"]["value"] == true).then_some(())
-            };
-            if ready.await.is_some() {
+            if self.eval_recorder("!!(globalThis.__tfIdle && globalThis.__tfIdle())").await == Some(json!(true)) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("the recorder never became idle");
+    }
+
+    /// Evaluate in the recorder's own world of the current top document.
+    pub async fn eval_recorder(&self, expr: &str) -> Option<Value> {
+        let frame = self.call("Page.getFrameTree", json!({})).await.ok()?["frameTree"]["frame"]["id"].clone();
+        // Same name as the recorder's world: Chrome returns that world, not a new one.
+        let world = self.call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "__tf"})).await.ok()?;
+        let r = self.call("Runtime.evaluate", json!({"contextId": world["executionContextId"], "expression": expr, "returnByValue": true})).await.ok()?;
+        Some(r["result"]["value"].clone())
     }
 
     pub async fn centre_of(&self, selector: &str) -> (f64, f64) {

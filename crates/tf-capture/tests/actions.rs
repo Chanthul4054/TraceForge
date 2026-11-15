@@ -53,8 +53,10 @@ async fn each_action_kind_is_recorded_once_in_order_with_its_dispatch_evidence()
     let p = &s.page;
     install(p, FORM, HANDLERS).await;
 
-    // 1. Select by keyboard, the way Chrome on Windows changes a closed select.
-    p.eval("document.getElementById('colour').focus(); 1").await;
+    // 1. Select by keyboard, the way Chrome on Windows changes a closed select. Focus arrives by Tab, as a
+    //    person's does: `focus()` from a script in a window without focus fires no focusin (see the test below).
+    key(p, "Tab", 9, None).await;
+    p.wait_for("document.activeElement.id === 'colour'").await;
     p.settle().await;
     key(p, "ArrowDown", 40, None).await;
     requests_done(p, 1).await;
@@ -89,8 +91,9 @@ async fn each_action_kind_is_recorded_once_in_order_with_its_dispatch_evidence()
     // Each action with its locator result, as finalisation leaves it.
     let actions: Vec<(u64, &Action)> = recs.iter().filter_map(|r| match &r.event { Event::Action(a) => Some((r.seq, merged.iter().find(|m| m.id == a.id).unwrap())), _ => None }).collect();
     for (seq, a) in &actions {
-        println!("seq {seq:>2}  {:<8} {:<8} {:<48} {:?}", format!("{:?}", a.action), a.value.as_deref().unwrap_or("-"), a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution);
+        println!("seq {seq:>2}  {:<8} {:<8} {:<48} {:?} {}", format!("{:?}", a.action), a.value.as_deref().unwrap_or("-"), a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution, a.ahead);
     }
+    assert!(matches!(actions[0].1.resolution, Resolution::Verified { when: ResolvedWhen::BeforeAction, .. }), "a select reached by keyboard is checked while it has focus: {:?}", actions[0].1.resolution);
     use ActionKind::*;
     let got: Vec<(ActionKind, Option<&str>, &str)> = actions.iter().map(|(_, a)| (a.action, a.value.as_deref(), a.locator().expect("verified locator").code.as_str())).collect();
     assert_eq!(got, vec![
@@ -169,4 +172,43 @@ async fn later_submit_by_a_script_is_not_credited_to_the_earlier_click() {
     let e = recs.iter().find_map(|r| match &r.event { Event::Exchange(e) if cause(&e.url) == Some("late") => Some(e), _ => None }).unwrap();
     println!("late submit -> {:?}", e.attribution);
     assert!(!matches!(e.attribution, Attribution::Action { basis: Basis::Sync, .. }), "{:?}", e.attribution);
+}
+
+/// Why a `<select>` changed by keyboard was once reported as verified after the action. The cause was the test:
+/// `focus()` from a script in a window that does not have focus fires no `focusin`, so the recorder had no
+/// signal to check the select ahead; the first key press then focuses the page and `focusin` arrives immediately
+/// before `keydown`, `input` and `change`. With focus arriving as a person's does, the check runs first.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyboard_select_event_sequence() {
+    let server = Server::start(4506);
+    let s = Session::start("actions-select", &server).await;
+    let p = &s.page;
+    const PAGE: &str = r#"<select id="colour"><option value="r">Red</option><option value="g">Green</option><option value="b">Blue</option></select>"#;
+    const LOG: &str = "window.__ev = []; if (!window.__logging) { window.__logging = 1; for (const t of ['focusin', 'keydown', 'input', 'change']) window.addEventListener(t, e => window.__ev.push(t + ':' + (e.target.id || e.target.nodeName) + (t === 'keydown' ? ':' + e.key : '')), true); }";
+    let events = || async { serde_json::from_value::<Vec<String>>(p.eval("window.__ev").await).unwrap() };
+
+    // The artifact: no focusin until the key arrives, so nothing could be checked ahead. Still never a guess.
+    install(p, PAGE, LOG).await;
+    p.eval("document.getElementById('colour').focus(); 1").await;
+    assert_eq!((p.eval("document.hasFocus()").await, events().await), (json!(false), vec![]), "a script's focus() in a window without focus is silent");
+    p.settle().await;
+    key(p, "ArrowDown", 40, None).await;
+    let a = s.actions(1).await.pop().unwrap();
+    println!("focus() from a script: {:?} -> {:?} ({})", events().await, a.resolution, a.ahead);
+    assert_eq!(events().await, ["focusin:colour", "keydown:colour:ArrowDown", "input:colour", "change:colour"]);
+    assert_eq!((a.action, a.value.as_deref()), (ActionKind::Select, Some("g")));
+    assert!(!a.ahead.is_empty() && !matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::BeforeAction, .. }), "{:?}", a.resolution);
+    assert!(a.locator().is_none_or(|l| l.code == "locator('#colour')"));
+
+    // As a person does it: focus is already in the select and the recorder has had its pause.
+    p.settle().await;
+    p.eval("window.__ev = []; 1").await;
+    key(p, "ArrowDown", 40, None).await;
+    let a = s.actions(2).await.pop().unwrap();
+    println!("focus already there:   {:?} -> {:?}", events().await, a.resolution);
+    assert_eq!(events().await, ["keydown:colour:ArrowDown", "input:colour", "change:colour"]);
+    assert_eq!((a.action, a.value.as_deref(), a.locator().map(|l| l.code.as_str())), (ActionKind::Select, Some("b"), Some("locator('#colour')")));
+    assert!(matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::BeforeAction, .. }) && a.ahead.is_empty(), "{:?} {}", a.resolution, a.ahead);
+    let (log, stats) = s.end().await;
+    common::assert_handlers_within_budget(&common::settled(&log), &stats);
 }

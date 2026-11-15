@@ -132,6 +132,11 @@ pub struct Stats {
     /// Slowest locator resolution (engine time on the page's thread) and longest wait in the resolver's queue, in ms.
     pub locator_ms_max: f64,
     pub locator_queue_ms_max: f64,
+    /// Locator checks made ahead of an action, their total cost on the page's thread in ms, and how many were
+    /// thrown away without serving any action (the page changed first).
+    pub speculative_checks: usize,
+    pub speculative_ms: f64,
+    pub speculative_unused: usize,
     /// Slowest recorder event handler: the one that captures an action, and the ones that only note intent. In ms.
     pub capture_ms_max: f64,
     pub intent_ms_max: f64,

@@ -82,6 +82,9 @@ pub struct Action {
     /// What the target was when the action happened, captured in the event handler.
     #[serde(default)]
     pub target: Option<Target>,
+    /// Why no verified locator was ready when the action happened. Empty when one was.
+    #[serde(default)]
+    pub ahead: String,
     /// Filled together with `resolution`. Empty while pending and when unresolved.
     pub locators: Vec<Locator>,
     #[serde(default)]
@@ -344,7 +347,7 @@ mod tests {
         roundtrip(Event::Action(Action {
             action: ActionKind::Fill, secret: true, value: None, field_name: "password".into(), url: "http://a.test/".into(), top_frame: true, id: 4,
             target: Some(Target { tag: "input".into(), attrs: [("type".to_string(), "password".to_string())].into(), text: String::new(), path: vec![1, 0, 2] }),
-            resolution: Resolution::Verified { when: ResolvedWhen::AfterAction, resolve_ms: 4.5, queued_ms: 12.0 }, capture_ms: Some(0.3), input_delay_ms: 1.0,
+            resolution: Resolution::Verified { when: ResolvedWhen::AfterAction, resolve_ms: 4.5, queued_ms: 12.0 }, capture_ms: Some(0.3), input_delay_ms: 1.0, ahead: "the check ahead had not run yet".into(),
             locators: vec![Locator { kind: LocatorKind::Preferred, selector: "internal:label=\"Password\"i".into(), code: "getByLabel('Password')".into(), matches: 1, hits_target: true },
                            Locator { kind: LocatorKind::Css, selector: "#password".into(), code: "locator('#password')".into(), matches: 2, hits_target: false }],
         }));

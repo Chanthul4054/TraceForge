@@ -53,33 +53,81 @@
     return list;
   };
 
+  const CONFIG = globalThis.__tfConfig || {};
+  const SPECULATE = CONFIG.speculate !== false; // check elements ahead of the action (see `intent`)
   const OBSERVE = { subtree: true, childList: true, attributes: true, characterData: true };
   const MAX_JOBS = 64;  // actions waiting for a locator; beyond this an action is reported unresolved at once
+  const MAX_CACHE = 256; // checked elements remembered on a page that does not change; the oldest is forgotten first
   const RETRIES = 4;    // re-checks of a hovered or focused element on a page that keeps changing
-  const REST_MS = 40;   // the pointer must rest this long before its element is checked ahead of a click
+  const REST_MS = CONFIG.rest_ms === undefined ? 40 : CONFIG.rest_ms; // the pointer must rest this long before its element is checked ahead of a click
   const QUIET_MS = 30;  // the page must be quiet this long before a changed page is checked again
   const cache = new Map();                   // element -> { list, ms }, true for the page as it is right now
   const jobs = [];                           // { id, el, at, changed }, oldest first
+  const keep = (el, entry) => {
+    if (cache.size >= MAX_CACHE) { const [old, c] = cache.entries().next().value; if (c.ahead && !c.used) spec.unused++; cache.delete(old); }
+    cache.set(el, entry); checkedOnce.add(el);
+  };
   const hot = { pointer: null, focus: null }; // where the next action is likely to land
   let watching = false, scheduled = false, retries = 0, rest = 0, quiet = 0;
+  // Accounting of work done ahead of actions: checks made, their cost, and how many were thrown away unused.
+  const spec = { runs: 0, ms: 0, unused: 0 };
+  const checkedOnce = new WeakSet(); // elements that had a result at some point
+  let lastChange = '';               // what last changed the page, for the record of why a result was lost
 
-  const changed = () => {
+  // What a locator check depends on that no mutation record reports.
+  // 1. State of the target held in properties. Read inside event handlers, so property reads only: asking
+  //    whether the element is visible (`checkVisibility`) makes the browser recalculate style on the spot, and
+  //    was measured at 10.6 ms in a handler on a 300-row page. Visibility is covered by 2 and by mutation records.
+  const stateOf = el => ({ disabled: el.disabled === true, checked: el.checked === true, value: typeof el.value === 'string' ? el.value : null }); // `value` is compared here and never sent
+  const differs = (a, b, skip) => ['disabled', 'checked', 'value'].find(k => k !== skip && a[k] !== b[k]);
+  // 2. Style sheets added, removed, switched or given a different number of rules (which can show or hide other
+  //    elements and so change what a locator matches). An edit inside an existing rule is NOT seen: see DAY2.md.
+  const sheets = () => {
+    let n = 0;
+    for (const list of [document.styleSheets, document.adoptedStyleSheets || []]) for (const s of list) { n += 1000003 + (s.disabled ? 7 : 0); try { n += s.cssRules.length; } catch (e) {} }
+    return n;
+  };
+  let sig = 0;
+  // 3. Open shadow roots anywhere on the page: Playwright's locators look inside them, the document's observer
+  //    does not. Returns false if it finds one that was not being watched until now. Walks the page, so it is
+  //    only ever called from the resolver's own task. A root attached after this walk is NOT seen: see DAY2.md.
+  const roots = new Set();
+  const watchShadows = () => {
+    let all = true;
+    const walk = root => { for (const el of root.querySelectorAll('*')) if (el.shadowRoot) { if (!roots.has(el.shadowRoot)) { all = false; roots.add(el.shadowRoot); observer.observe(el.shadowRoot, OBSERVE); } walk(el.shadowRoot); } };
+    walk(document);
+    return all;
+  };
+
+  const changed = recs => {
+    const r = recs && recs[0];
+    if (r) lastChange = `${r.type} on <${(r.target.nodeName || '').toLowerCase()}${r.target.id ? '#' + r.target.id : ''}>${r.attributeName ? ' [' + r.attributeName + ']' : ''}`;
+    for (const c of cache.values()) if (c.ahead && !c.used) spec.unused++;
     cache.clear();
     for (const j of jobs) j.changed = true;
     if (retries < RETRIES && (hot.pointer || hot.focus) && !quiet) quiet = setTimeout(() => { quiet = 0; retries++; schedule(); }, QUIET_MS);
   };
   const observer = new MutationObserver(changed);
   // Changes the observer has seen but not yet reported count too.
-  const flush = () => { if (watching && observer.takeRecords().length) changed(); };
+  const flush = () => {
+    if (!watching) return;
+    const recs = observer.takeRecords();
+    if (recs.length) changed(recs);
+    const now = sheets();
+    if (now !== sig) { sig = now; changed([{ type: 'style sheets', target: { nodeName: 'style' } }]); }
+  };
   const watch = el => {
-    if (!watching) { observer.observe(document, OBSERVE); watching = true; }
-    // A document observer does not see inside shadow roots: watch the ones the element lives in.
-    for (let r = el.getRootNode(); r instanceof ShadowRoot; r = r.host.getRootNode()) observer.observe(r, OBSERVE);
+    if (!watching) { observer.observe(document, OBSERVE); watching = true; sig = sheets(); }
+    // A document observer does not see inside shadow roots: watch the ones the element lives in (cheap; the rest
+    // of the page's shadow roots are found by `watchShadows`).
+    for (let r = el.getRootNode(); r instanceof ShadowRoot; r = r.host.getRootNode()) if (!roots.has(r)) { roots.add(r); observer.observe(r, OBSERVE); }
   };
 
   const channel = new MessageChannel();
+  // Posting this as a `user-blocking` task was tried and measured: it does not win the race against a click
+  // that follows pointer-down within a millisecond any more often than an ordinary task (DAY2.md).
   const schedule = () => { if (!scheduled) { scheduled = true; channel.port2.postMessage(0); } };
-  channel.port1.onmessage = () => {
+  const run = () => {
     scheduled = false;
     if (!pw) return; // goes on when the engine arrives
     flush();
@@ -87,26 +135,36 @@
     if (job) {
       const queued_ms = performance.now() - job.at;
       const fail = reason => send({ type: 'locators', id: job.id, status: 'unresolved', reason, queued_ms });
+      const watched = watchShadows(); flush();
+      const d = job.el.isConnected && differs(job.state, stateOf(job.el));
       if (!job.el.isConnected) fail('the target was removed before it could be verified');
       else if (job.changed) fail('the page changed before the target could be verified');
+      else if (d) fail(`the target changed before it could be verified (${d})`);
+      else if (!watched) fail('a shadow root on the page was not being watched when the action happened');
       else {
         const t0 = performance.now(), list = locators(job.el), resolve_ms = performance.now() - t0;
-        cache.set(job.el, { list, ms: resolve_ms });
+        keep(job.el, { list, ms: resolve_ms, state: stateOf(job.el) });
         send({ type: 'locators', id: job.id, status: 'verified', locators: list, resolve_ms, queued_ms });
       }
     } else {
       const el = [hot.pointer, hot.focus].find(el => el && el.isConnected && !cache.has(el));
       if (el) {
-        watch(el); flush();
-        const t0 = performance.now(), list = locators(el);
-        cache.set(el, { list, ms: performance.now() - t0 });
+        watch(el); watchShadows(); flush();
+        const t0 = performance.now(), list = locators(el), ms = performance.now() - t0;
+        keep(el, { list, ms, ahead: true, used: 0, state: stateOf(el) });
+        spec.runs++; spec.ms += ms;
       }
     }
     if (jobs.length || [hot.pointer, hot.focus].some(el => el && el.isConnected && !cache.has(el) && retries < RETRIES)) schedule();
-    else if (!cache.size) { observer.disconnect(); watching = false; } // nothing to protect: stop watching the page
+    else {
+      if (!cache.size) { observer.disconnect(); watching = false; roots.clear(); } // nothing to protect: stop watching the page
+      if (spec.runs || spec.unused) { send({ type: 'spec', runs: spec.runs, ms: spec.ms, unused: spec.unused }); spec.runs = spec.ms = spec.unused = 0; }
+    }
   };
+  channel.port1.onmessage = run;
   globalThis.__tfEngine = make => { try { pw = make(); } catch (e) {} globalThis.__tfEngine.ready = !!pw; schedule(); };
   // For tests: nothing is waiting or running.
+  globalThis.__tfSizes = () => ({ cache: cache.size, jobs: jobs.length, roots: roots.size });
   globalThis.__tfIdle = () => !!pw && !scheduled && !rest && !quiet && !jobs.length;
 
   // Intent. These handlers only note an element and post a task; `intent_ms` is the slowest one since last reported.
@@ -118,6 +176,7 @@
     let el = at && at.closest && at.closest(ACTIONABLE);
     const label = at && at.closest && at.closest('label');
     if (label && label.control) el = label.control; // a click on a label acts on its control
+    if (!SPECULATE) el = null;
     if (el && hot[slot] !== el) {
       hot[slot] = el; retries = 0;
       clearTimeout(rest); rest = 0;
@@ -168,10 +227,20 @@
     o.delay_ms = e && e.isTrusted ? Math.max(0, t0 - e.timeStamp) : 0; // how long the event waited for the page's thread
     o.target = evidence(el);
     flush();
-    const ready = pw && cache.get(el);
-    if (ready) { o.status = 'verified'; o.locators = ready.list; o.resolve_ms = ready.ms; }
+    let ready = pw && cache.get(el);
+    // The target as it is now, and as it was just before this action's own effect on it: a click has already
+    // flipped a checkbox, and a fill or a choice is by definition a new value.
+    const now = stateOf(el), before = { ...now };
+    if ((o.type === 'check' || o.type === 'uncheck') && el.type === 'checkbox') before.checked = !now.checked;
+    const own = el.type === 'radio' ? 'checked' : (o.type === 'fill' || o.type === 'select') ? 'value' : null;
+    const drift = ready && differs(ready.state, before, own);
+    if (drift) ready = null; // checked ahead on a target that has since changed in a way no mutation record shows
+    if (ready) { o.status = 'verified'; o.locators = ready.list; o.resolve_ms = ready.ms; ready.used = 1; }
+    // Why nothing was ready, for the record: this is what decides whether the action can still be verified.
+    else o.ahead = drift ? `checked ahead, but the target changed since (${drift})` : !pw ? 'the locator engine was not loaded yet' : !SPECULATE ? 'checking ahead is switched off' : checkedOnce.has(el) ? `checked ahead, but the page changed since (${lastChange})` : (hot.pointer === el || hot.focus === el) ? 'the check ahead had not run yet' : 'no pointer or focus signalled this element';
+    if (ready) {}
     else if (jobs.length >= MAX_JOBS) { o.status = 'unresolved'; o.reason = 'too many actions were waiting for a locator'; }
-    else { watch(el); jobs.push({ id: o.id, el, at: t0, changed: false }); schedule(); }
+    else { watch(el); jobs.push({ id: o.id, el, at: t0, changed: false, state: now }); schedule(); }
     retries = 0;
     o.intent_ms = intent_ms; intent_ms = 0;
     // The handler's time so far. The complete figure, including this report, follows with the action's 'end';
