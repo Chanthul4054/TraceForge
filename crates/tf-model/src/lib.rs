@@ -65,7 +65,7 @@ pub struct Action {
     pub id: u64,
     pub action: ActionKind,
     pub locators: Vec<Locator>,
-    /// Typed text. Always `None` when `secret` is true: the value never leaves the page.
+    /// Typed text, chosen option or pressed key. Always `None` when `secret` is true: the value never leaves the page.
     pub value: Option<String>,
     pub secret: bool,
     pub field_name: String,
@@ -84,6 +84,12 @@ impl Action {
 pub enum ActionKind {
     Click,
     Fill,
+    /// `value` is the chosen option's value.
+    Select,
+    Check,
+    Uncheck,
+    /// `value` is the key. Only `Enter` in a text field is recorded.
+    Press,
 }
 
 /// A way to find the element of an action again, generated and checked in the page by Playwright's own

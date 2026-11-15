@@ -597,6 +597,14 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | A13 budgets after increment 1 (monitoring) | `cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture` | 2 valid idle invocations: page load +9.2 / +9.7 ms, per call +0.42 / +0.46 ms; 1 contended invocation (CPU 20%) +9.9 ms, not counted. No clear change from the baseline (+8.6 to +10.4). A13 remains OPEN |
 | 2026-11-15 | Full workspace suite after increment 1 | `cargo test --workspace` | 118 passed, 0 failed |
 
+| 2026-11-15 | **Day 2 increment 2**: select, check, uncheck, radio, Enter-to-submit (with and without a submit button), submit by click: each recorded once, in replay order, with a verified locator | `cargo test -p tf-capture --test actions each_action -- --nocapture` | passed; 9 actions in order: Select, Check, Uncheck, Check, Fill, Press, Click, Fill, Press |
+| 2026-11-15 | Dispatch evidence for the new kinds: requests issued in click, change and submit handlers are attributed to the action that caused them (continuations recognised by element, `submitter` or held Enter, never by time) | same test | 9 of 9 requests attributed `Sync` to the right action |
+| 2026-11-15 | Navigation by link: one click, then the navigation | `cargo test -p tf-capture --test actions link -- --nocapture` | passed |
+| 2026-11-15 | Interactions that are not recorded (multi-select, file upload) are flagged `unsupported_feature`, nothing half-recorded | `cargo test -p tf-capture --test actions interactions` | passed |
+| 2026-11-15 | A submit made later by a script is not credited to an earlier click with sync evidence | `cargo test -p tf-capture --test actions later_submit -- --nocapture` | passed; attributed `Window` 0.5, below the assertable threshold |
+| 2026-11-15 | Stability of increments 1 and 2 | `cargo test -p tf-capture --test actions --test locators`, 8 times | 8 of 8 runs, 7 of 7 tests each |
+| 2026-11-15 | Full workspace suite after increment 2 | `cargo test --workspace` | 122 passed, 0 failed |
+
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 
 <!-- ledger rows -->

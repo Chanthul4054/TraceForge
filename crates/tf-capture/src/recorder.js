@@ -41,28 +41,82 @@
     }
     return list;
   };
-  const timed = (o, el) => { const t0 = performance.now(); o.locators = locators(el); o.gen_ms = performance.now() - t0; return o; };
+
+  const origin = e => (e.composedPath && e.composedPath()[0]) || e.target; // the real element inside an open shadow root
   const isText = el => el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !/^(button|submit|checkbox|radio|reset|file|image)$/i.test(el.type));
+  const isToggle = el => el.tagName === 'INPUT' && /^(checkbox|radio)$/i.test(el.type);
+  const isSubmit = el => (el.tagName === 'BUTTON' && el.type === 'submit') || (el.tagName === 'INPUT' && /^(submit|image)$/i.test(el.type));
+  const secretField = el => el.type === 'password' || SENS.test(`${el.name} ${el.id} ${el.autocomplete || ''}`);
+  const toggled = el => (el.type === 'radio' || el.checked ? 'check' : 'uncheck');
 
   // An action is reported when its event starts dispatching (capture on window: before any page handler)
   // and closed when dispatch has finished (bubble on window: after every page handler, plus one microtask).
   // A request that starts between those two moments was issued by that action; nothing else can run in between.
+  //
+  // Some events are the browser's own continuation of an action: the `change` after a click on a checkbox, the
+  // `submit` after a click on a submit button or after Enter. They are recognised by what they are (same element,
+  // `submitter`, Enter still held), never by time, and re-open the window of the action that caused them.
   let seq = 0, open = 0;
-  const begin = o => { o.id = open = ++seq; send(o); };
+  let last = null;   // { id, el } of the action dispatched in this task. Dropped at the next task: a later event is not its continuation.
+  let enter = null;  // { id, form }: Enter is down in a text field of this form. Dropped on keyup.
+  const dirty = new WeakSet(); // text fields edited since their value was last reported
+  const begin = (o, el) => {
+    o.id = open = ++seq;
+    const t0 = performance.now(); o.locators = locators(el); o.gen_ms = performance.now() - t0;
+    send(o);
+    const mine = last = { id: o.id, el };
+    setTimeout(() => { if (last === mine) last = null; }, 0);
+  };
+  const resume = id => { open = id; send({ type: 'resume', id }); };
   const end = () => { const id = open; open = 0; if (id) queueMicrotask(() => send({ type: 'end', id })); };
+  const fill = el => {
+    dirty.delete(el);
+    const secret = secretField(el); // secret fields: the value never leaves the page
+    begin({ type: 'fill', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el);
+  };
+
+  window.addEventListener('input', e => { const el = origin(e); if (el && el.tagName && isText(el)) dirty.add(el); }, true);
 
   window.addEventListener('click', e => {
-    const at = (e.composedPath && e.composedPath()[0]) || e.target; // the real element inside an open shadow root
+    const at = origin(e);
     const el = at && at.closest && (at.closest('button,a,[role],input,select,textarea,[data-testid]') || at);
-    if (!el || !el.tagName || isText(el)) return;
-    begin(timed({ type: 'click' }, el));
+    if (!el || !el.tagName || isText(el) || el.tagName === 'SELECT' || el.tagName === 'OPTION') return; // fields and selects report on change
+    // Enter in a form clicks its default button for the user: part of the key press, not a second action.
+    if (enter && e.detail === 0 && isSubmit(el) && el.form === enter.form) return resume(enter.id);
+    // A click on a label is passed on to its control, whose own event is the one to record.
+    const label = at.closest('label');
+    if (label && label.control && label.control !== el) return;
+    begin({ type: isToggle(el) ? toggled(el) : 'click' }, el);
   }, true);
+
   window.addEventListener('change', e => {
-    const el = (e.composedPath && e.composedPath()[0]) || e.target; if (!el || !el.tagName || !isText(el)) return;
-    // Secret fields: the value never leaves the page.
-    const secret = el.type === 'password' || SENS.test(`${el.name} ${el.id} ${el.autocomplete || ''}`);
-    begin(timed({ type: 'fill', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el));
+    const el = origin(e); if (!el || !el.tagName) return;
+    if (isToggle(el)) return last && last.el === el ? resume(last.id) : begin({ type: toggled(el) }, el);
+    if (el.tagName === 'SELECT') {
+      if (el.multiple) return send({ type: 'unsupported', name: 'multi-select' });
+      const secret = secretField(el);
+      return begin({ type: 'select', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el);
+    }
+    if (el.tagName === 'INPUT' && el.type === 'file') return send({ type: 'unsupported', name: 'file upload' });
+    // After Enter the value was already reported (see keydown); the browser's change for it is not a second fill.
+    if (isText(el) && (dirty.has(el) || !e.isTrusted)) fill(el);
   }, true);
-  window.addEventListener('click', end, false);
-  window.addEventListener('change', end, false);
+
+  window.addEventListener('keydown', e => {
+    const el = origin(e);
+    if (e.key !== 'Enter' || e.isComposing || !el || el.tagName !== 'INPUT' || !isText(el)) return;
+    // The browser reports the field's change only after this key. Replay must type before it presses Enter.
+    if (dirty.has(el)) { fill(el); end(); }
+    begin({ type: 'press', key: 'Enter' }, el);
+    enter = { id: seq, form: el.form };
+  }, true);
+  window.addEventListener('keyup', () => { enter = null; }, true);
+  window.addEventListener('pointerdown', () => { enter = null; }, true);
+
+  window.addEventListener('submit', e => {
+    if (enter && enter.form && enter.form === e.target) resume(enter.id);
+    else if (last && e.submitter && e.submitter === last.el) resume(last.id);
+  }, true);
+
+  for (const t of ['click', 'change', 'keydown', 'submit']) window.addEventListener(t, end, false);
 })();

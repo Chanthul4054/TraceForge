@@ -145,6 +145,8 @@ struct PageMessage {
     #[serde(default)]
     value: Option<String>,
     #[serde(default)]
+    key: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     url: String,
@@ -166,20 +168,34 @@ struct PendingAction {
 struct Actions {
     pending: Option<PendingAction>,
     next_id: u64,
+    /// The action written out last, as (id in the page, id in the session): its dispatch may be re-opened.
+    last: Option<(u64, u64)>,
+    /// A re-opened dispatch window: (id in the page, id in the session, since when).
+    resumed: Option<(u64, u64, Instant)>,
 }
 impl Actions {
     /// Write out the pending action. `clean`: its dispatch ended with the page's own "end" message.
     fn finish(&mut self, clean: bool, net: &mut Network, out: &mut Vec<Captured>) {
+        self.end_resumed(clean, net);
         if let Some(p) = self.pending.take() {
             net.end_dispatch(p.action.id, clean);
+            self.last = Some((p.page_id, p.action.id));
             let unverified = p.action.locator().is_none().then(|| Event::Warning { code: WarningCode::LocatorUnverified, detail: format!("action {}", p.action.id) });
             out.push(Captured { wall_ms: p.wall_ms, event: Event::Action(p.action) });
             out.extend(unverified.map(|event| Captured { wall_ms: p.wall_ms, event }));
         }
     }
+    fn end_resumed(&mut self, clean: bool, net: &mut Network) {
+        if let Some((_, action, _)) = self.resumed.take() {
+            net.end_dispatch(action, clean);
+        }
+    }
     fn finish_if_overdue(&mut self, net: &mut Network, out: &mut Vec<Captured>) {
         if self.pending.as_ref().is_some_and(|p| p.since.elapsed() > ACTION_END_WAIT) {
             self.finish(false, net, out);
+        }
+        if self.resumed.is_some_and(|r| r.2.elapsed() > ACTION_END_WAIT) {
+            self.end_resumed(false, net);
         }
     }
     /// Returns true when the recorder in the page asks for the locator engine.
@@ -198,21 +214,36 @@ impl Actions {
             }
             "doc" => {}
             "engine" => return true,
-            "click" | "fill" => {
+            "click" | "fill" | "select" | "check" | "uncheck" | "press" => {
+                let kind = match msg.kind.as_str() {
+                    "fill" => ActionKind::Fill,
+                    "select" => ActionKind::Select,
+                    "check" => ActionKind::Check,
+                    "uncheck" => ActionKind::Uncheck,
+                    "press" if msg.key == "Enter" => ActionKind::Press,
+                    "click" => ActionKind::Click,
+                    _ => {
+                        net.stats.rejected_page_messages += 1;
+                        return false;
+                    }
+                };
                 self.finish(false, net, out);
                 net.stats.actions += 1;
                 if msg.gen_ms.is_finite() { net.stats.locator_ms_max = net.stats.locator_ms_max.max(msg.gen_ms); }
                 self.next_id += 1;
-                let fill = msg.kind == "fill";
                 net.begin_dispatch(self.next_id);
                 self.pending = Some(PendingAction {
                     page_id: msg.id, wall_ms: msg.t, since: Instant::now(),
                     action: Action {
                         id: self.next_id,
-                        action: if fill { ActionKind::Fill } else { ActionKind::Click },
+                        action: kind,
                         locators: msg.locators,
                         // Enforced here as well as in the page and the redactor.
-                        value: if msg.secret || !fill { None } else { msg.value },
+                        value: match kind {
+                            ActionKind::Fill | ActionKind::Select if !msg.secret => msg.value,
+                            ActionKind::Press => Some(msg.key),
+                            _ => None,
+                        },
                         secret: msg.secret, field_name: msg.name, url: msg.url, top_frame: msg.top,
                     },
                 });
@@ -220,8 +251,22 @@ impl Actions {
             "end" => {
                 if self.pending.as_ref().is_some_and(|p| p.page_id == msg.id) {
                     self.finish(true, net, out);
+                } else if self.resumed.is_some_and(|r| r.0 == msg.id) {
+                    self.end_resumed(true, net);
                 }
             }
+            // The browser continues an action it already reported (change after a toggle, submit after a click or
+            // Enter). Requests from here to the next "end" were issued by that action.
+            "resume" => {
+                // Its first window never closed: what ran in the gap is unknown, so that evidence goes.
+                self.finish(false, net, out);
+                if let Some((page_id, action)) = self.last.filter(|l| l.0 == msg.id) {
+                    net.begin_dispatch(action);
+                    self.resumed = Some((page_id, action, Instant::now()));
+                }
+            }
+            // Something the user did that is not recorded. Say so; a generated test would silently skip it.
+            "unsupported" => out.push(Captured { wall_ms: msg.t, event: Event::Warning { code: WarningCode::UnsupportedFeature, detail: msg.name.chars().take(80).collect() } }),
             _ => net.stats.rejected_page_messages += 1,
         }
         false
@@ -231,7 +276,7 @@ impl Actions {
 async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::UnboundedReceiver<Value>, out_tx: mpsc::UnboundedSender<Captured>, mut stop: oneshot::Receiver<()>) -> Stats {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel::<BodyResult>();
     let mut net = Network::new(cdp.clone(), page.clone(), body_tx);
-    let mut actions = Actions { pending: None, next_id: 0 };
+    let mut actions = Actions { pending: None, next_id: 0, last: None, resumed: None };
     let mut out: Vec<Captured> = Vec::new();
 
     // Heartbeat: a browser that is alive but hung sends no events and closes no pipe.
