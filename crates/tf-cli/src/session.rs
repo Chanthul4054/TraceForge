@@ -3,29 +3,37 @@
 //! While recording, records go to `session.partial.ndjson`. They are already redacted when written.
 //! `session.ndjson` appears only after finalisation: attribution, then a second redaction pass with every
 //! secret learned during the session. A directory with only the partial file is a quarantined session:
-//! `load_session` refuses it, so nothing downstream can use or export it by accident.
+//! `load_session` refuses it, so nothing downstream can use or export it by accident. `recover` rebuilds a
+//! usable (and flagged) session from it; `discard` deletes it.
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tf_model::*;
 use tf_redact::{Redacted, Redactor};
 
 pub const PARTIAL: &str = "session.partial.ndjson";
 pub const FINAL: &str = "session.ndjson";
 const TMP: &str = "session.ndjson.tmp";
+const SCRUB_TMP: &str = "session.partial.tmp";
 
 pub struct SessionWriter {
     dir: PathBuf,
-    file: File,
+    /// `None` only if the partial file could not be reopened after a rewrite; appends then fail.
+    file: Option<File>,
     pub records: usize,
+    /// Times the partial file was rewritten because a secret was named after it had been written.
+    pub rescrubs: usize,
+    /// When the last rewrite ended and how long it took: the next one waits ten times as long.
+    last_rescrub: (Instant, Duration),
 }
 
 impl SessionWriter {
     pub fn create(dir: &Path) -> io::Result<SessionWriter> {
         std::fs::create_dir_all(dir)?;
-        Ok(SessionWriter { dir: dir.to_path_buf(), file: File::create(dir.join(PARTIAL))?, records: 0 })
+        Ok(SessionWriter { dir: dir.to_path_buf(), file: Some(File::create(dir.join(PARTIAL))?), records: 0, rescrubs: 0, last_rescrub: (Instant::now(), Duration::ZERO) })
     }
 
     /// The only way onto disk: a record that has been through the redactor.
@@ -34,9 +42,43 @@ impl SessionWriter {
         let mut line = Vec::with_capacity(r.as_str().len() + 1);
         line.extend_from_slice(r.as_str().as_bytes());
         line.push(b'\n');
-        self.file.write_all(&line)?;
+        self.file.as_mut().ok_or_else(|| io::Error::other("the session file is not open"))?.write_all(&line)?;
         self.records += 1;
         Ok(())
+    }
+
+    /// A secret can be written in the clear before anything names it (a passphrase in a comment field, named
+    /// only by the login request that follows). When the redactor has just learned such a secret, rewrite
+    /// what is on disk so far. Without this the clear copy would sit in the partial file until finalisation,
+    /// and for ever if the recorder is killed.
+    ///
+    /// Bounded cost: a rewrite reads the whole file, so the next one waits ten times as long as the last one
+    /// took. Until then the backlog stays raised. Never fatal: if the file cannot be replaced (another program
+    /// holds it) recording goes on and the rewrite is tried again later.
+    pub fn rescrub_if_due(&mut self, redactor: &mut Redactor) -> bool {
+        if !redactor.has_backlog() || self.last_rescrub.0.elapsed() < self.last_rescrub.1 * 10 {
+            return false;
+        }
+        let started = Instant::now();
+        let (partial, tmp) = (self.dir.join(PARTIAL), self.dir.join(SCRUB_TMP));
+        let rewrite = (|| -> io::Result<()> {
+            let mut out = BufWriter::new(File::create(&tmp)?);
+            for line in BufReader::new(File::open(&partial)?).lines() {
+                out.write_all(redactor.finalize(&line?).as_bytes())?;
+                out.write_all(b"\n")?;
+            }
+            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            self.file = None; // Windows will not replace a file this process holds open
+            std::fs::rename(&tmp, &partial)
+        })();
+        let _ = std::fs::remove_file(&tmp); // only still there if the rewrite failed
+        self.file = std::fs::OpenOptions::new().append(true).open(&partial).ok();
+        self.last_rescrub = (Instant::now(), started.elapsed());
+        if rewrite.is_ok() {
+            redactor.take_backlog();
+            self.rescrubs += 1;
+        }
+        rewrite.is_ok()
     }
 
     /// Turn the partial file into the session file. Two streaming passes, so a long session is never
@@ -44,6 +86,13 @@ impl SessionWriter {
     pub fn finalize(self, redactor: &mut Redactor) -> io::Result<PathBuf> {
         let SessionWriter { dir, file, .. } = self;
         drop(file);
+        finalize_dir(&dir, redactor)
+    }
+}
+
+/// Partial file → session file: attribution, then every record sealed again with all secrets `redactor` knows.
+fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
+    {
         let partial = dir.join(PARTIAL);
 
         // Pass 1: attribution needs timing and identity only. A torn last line (killed mid-write) is skipped.
@@ -89,11 +138,79 @@ impl SessionWriter {
     }
 }
 
+fn is_quarantined(dir: &Path) -> bool {
+    dir.join(PARTIAL).exists() && !dir.join(FINAL).exists()
+}
+
+/// Rebuild a session from an interrupted recording.
+///
+/// Every record goes through the whole rule set again with a fresh redactor (two passes: learn, then apply),
+/// a torn last line is dropped, attribution runs, and the result is published like any other session.
+/// What recovery cannot do: the dead recorder's memory of secrets is gone. A secret that was written in the
+/// clear and named only in a record whose own copy was already replaced by a placeholder cannot be found
+/// again (`rescrub_if_due` keeps that window short while recording, it cannot close it). So the session is
+/// marked with a `recovered_session` warning and ends with reason `interrupted`.
+pub fn recover(dir: &Path) -> Result<PathBuf, SessionError> {
+    if !is_quarantined(dir) {
+        return Err(SessionError::NotQuarantined(dir.to_path_buf()));
+    }
+    let partial = dir.join(PARTIAL);
+    let records = || -> io::Result<_> { Ok(BufReader::new(File::open(&partial)?).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Record>(&l).ok())) };
+    let mut redactor = Redactor::new();
+    for mut r in records().map_err(SessionError::Io)? {
+        redactor.event(&mut r.event);
+    }
+    let tmp = dir.join(SCRUB_TMP);
+    let rebuilt = (|| -> io::Result<()> {
+        let mut out = BufWriter::new(File::create(&tmp)?);
+        let (mut seq, mut wall_ms, mut ended) = (0, 0.0, false);
+        let put = |out: &mut BufWriter<File>, redactor: &mut Redactor, r: Record| -> io::Result<()> {
+            out.write_all(redactor.seal(&r).as_str().as_bytes())?;
+            out.write_all(b"\n")
+        };
+        for mut r in records()? {
+            redactor.event(&mut r.event);
+            (seq, wall_ms, ended) = (r.seq, r.wall_ms, matches!(r.event, Event::SessionEnded { .. }));
+            put(&mut out, &mut redactor, r)?;
+        }
+        put(&mut out, &mut redactor, Record { seq: seq + 1, wall_ms, event: Event::Warning { code: WarningCode::RecoveredSession, detail: "rebuilt from an interrupted recording; review before sharing".into() } })?;
+        if !ended {
+            put(&mut out, &mut redactor, Record { seq: seq + 2, wall_ms, event: Event::SessionEnded { reason: EndReason::Interrupted } })?;
+        }
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, &partial)
+    })();
+    if let Err(e) = rebuilt {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SessionError::Io(e)); // the session stays quarantined, untouched
+    }
+    finalize_dir(dir, &mut redactor).map_err(SessionError::Io)
+}
+
+/// Delete an interrupted recording. Refuses anything that is not a quarantined session, removes only the
+/// files a recorder writes, and removes the directory only if nothing else is in it.
+/// This is an ordinary delete: the blocks stay on the disk until the file system reuses them.
+pub fn discard(dir: &Path) -> Result<(), SessionError> {
+    if !is_quarantined(dir) {
+        return Err(SessionError::NotQuarantined(dir.to_path_buf()));
+    }
+    for name in [SCRUB_TMP, TMP, PARTIAL] {
+        match std::fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(SessionError::Io(e)),
+            _ => {}
+        }
+    }
+    let _ = std::fs::remove_dir(dir); // fails, correctly, if anything else is in there
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum SessionError {
     /// The recording was interrupted before its final redaction pass. Not usable, not exportable.
     Quarantined(PathBuf),
     NotASession(PathBuf),
+    /// `recover` and `discard` act on interrupted recordings only.
+    NotQuarantined(PathBuf),
     Io(io::Error),
     Corrupt { line: usize },
 }
@@ -102,6 +219,7 @@ impl fmt::Display for SessionError {
         match self {
             SessionError::Quarantined(p) => write!(f, "{} was interrupted before it was finalised; it is quarantined and cannot be used or exported", p.display()),
             SessionError::NotASession(p) => write!(f, "{} is not a session directory", p.display()),
+            SessionError::NotQuarantined(p) => write!(f, "{} is not an interrupted recording", p.display()),
             SessionError::Io(e) => write!(f, "{e}"),
             SessionError::Corrupt { line } => write!(f, "session file is corrupt at line {line}"),
         }
@@ -125,7 +243,7 @@ pub fn load_session(dir: &Path) -> Result<Vec<Record>, SessionError> {
 
 /// Session directories under `root` that were never finalised.
 pub fn quarantined(root: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join(PARTIAL).exists() && !d.join(FINAL).exists()).collect()
+    std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| is_quarantined(d)).collect()
 }
 
 #[cfg(test)]
@@ -183,6 +301,113 @@ mod tests {
         assert_eq!(attr(3).assertable_action(), Some(2));
         assert!(matches!(attr(5), Attribution::Ambiguous { ref candidates } if candidates.len() == 2), "ambiguity must survive finalisation: {:?}", attr(5));
         assert!(!quarantined(d.parent().unwrap()).contains(&d));
+    }
+
+    const LOW: &str = "correct horse battery staple";
+    fn comment_then_login(w: &mut SessionWriter, red: &mut Redactor) {
+        write(w, red, 1, 0.0, Event::Navigation { url: "http://a.test/".into() });
+        write(w, red, 2, 1000.0, click(1));
+        write(w, red, 3, 1001.0, exchange("http://a.test/api/note", &format!("{{\"comment\":\"{LOW}\"}}"), Some(1)));
+        write(w, red, 4, 1400.0, exchange("http://a.test/api/login", &format!("{{\"password\":\"{LOW}\"}}"), None));
+    }
+    fn on_disk(d: &Path, name: &str) -> String {
+        std::fs::read_to_string(d.join(name)).unwrap()
+    }
+
+    #[test]
+    fn secret_named_after_it_was_written_is_scrubbed_from_the_partial_file() {
+        let d = dir("rescrub");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        write(&mut w, &mut red, 1, 0.0, Event::Navigation { url: "http://a.test/".into() });
+        assert!(!w.rescrub_if_due(&mut red), "nothing named yet: no rewrite");
+        comment_then_login(&mut w, &mut red);
+        assert!(on_disk(&d, PARTIAL).contains(LOW), "precondition: the comment was written in the clear");
+        assert!(w.rescrub_if_due(&mut red));
+        assert!(!on_disk(&d, PARTIAL).contains(LOW), "the partial file must be clean while still recording");
+        assert!(!d.join(SCRUB_TMP).exists());
+        assert!(!w.rescrub_if_due(&mut red), "nothing new: no second rewrite");
+
+        // The writer keeps working on the replaced file, and the session finalises as usual.
+        write(&mut w, &mut red, 6, 1500.0, click(2));
+        assert_eq!(on_disk(&d, PARTIAL).lines().count(), 6);
+        assert_eq!((w.records, w.rescrubs), (6, 1));
+        w.finalize(&mut red).unwrap();
+        assert_eq!(load_session(&d).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn rewrites_are_spaced_by_their_own_cost() {
+        let d = dir("rescrub-throttle");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        w.last_rescrub = (Instant::now(), Duration::from_secs(60)); // as if the last rewrite had taken a minute
+        assert!(!w.rescrub_if_due(&mut red), "too soon");
+        assert!(red.has_backlog(), "the work is postponed, not forgotten");
+        w.last_rescrub = (Instant::now() - Duration::from_secs(601), Duration::from_secs(60));
+        assert!(w.rescrub_if_due(&mut red));
+    }
+
+    #[test]
+    fn recover_rebuilds_a_flagged_session_from_an_interrupted_recording() {
+        let d = dir("recover");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        w.rescrub_if_due(&mut red);
+        std::fs::OpenOptions::new().append(true).open(d.join(PARTIAL)).unwrap().write_all(b"{\"seq\":5,\"wall_ms\":1.0,\"kind\":\"navig").unwrap();
+        drop((w, red)); // the recorder dies: no finalisation, and its memory of secrets is gone
+        assert!(matches!(load_session(&d), Err(SessionError::Quarantined(_))));
+
+        let path = recover(&d).unwrap();
+        assert_eq!(path, d.join(FINAL));
+        assert!(!d.join(PARTIAL).exists() && !d.join(SCRUB_TMP).exists() && !d.join(TMP).exists());
+        assert!(!on_disk(&d, FINAL).contains(LOW));
+        let recs = load_session(&d).unwrap();
+        assert_eq!(recs.len(), 6, "4 records, the torn fifth dropped, then the warning and the end");
+        assert!(matches!(recs[4].event, Event::Warning { code: WarningCode::RecoveredSession, .. }));
+        assert!(matches!(recs[5].event, Event::SessionEnded { reason: EndReason::Interrupted }));
+        assert!(matches!(&recs[2].event, Event::Exchange(e) if e.attribution.assertable_action() == Some(2)), "attribution ran");
+        assert!(matches!(recover(&d), Err(SessionError::NotQuarantined(_))), "a finished session is left alone");
+    }
+
+    /// The limit of recovery, demonstrated: the recorder died between naming a secret and scrubbing the file.
+    /// The login record already holds a placeholder, so nothing left on disk says what the comment contains.
+    #[test]
+    fn gap_recovery_cannot_scrub_a_secret_the_dead_recorder_had_only_just_learned() {
+        let d = dir("recover-gap");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        drop((w, red)); // killed before `rescrub_if_due` ran
+        recover(&d).unwrap();
+        assert!(on_disk(&d, FINAL).contains(LOW), "if this fails the gap is closed: update DAY2.md");
+        assert!(load_session(&d).unwrap().iter().any(|r| matches!(r.event, Event::Warning { code: WarningCode::RecoveredSession, .. })), "which is why a recovered session is flagged");
+    }
+
+    #[test]
+    fn discard_deletes_interrupted_recordings_and_nothing_else() {
+        let d = dir("discard");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        drop(w);
+        std::fs::write(d.join("notes.txt"), "mine").unwrap();
+        discard(&d).unwrap();
+        assert!(!d.join(PARTIAL).exists(), "the recording is gone");
+        assert_eq!(on_disk(&d, "notes.txt"), "mine", "a file the recorder did not write is not touched");
+        std::fs::remove_file(d.join("notes.txt")).unwrap();
+
+        // An interrupted recording with nothing else in its directory: the directory goes too.
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        drop(w);
+        discard(&d).unwrap();
+        assert!(!d.exists());
+
+        // A finished session and a directory that is not a session are refused.
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        comment_then_login(&mut w, &mut red);
+        w.finalize(&mut red).unwrap();
+        assert!(matches!(discard(&d), Err(SessionError::NotQuarantined(_))));
+        assert!(d.join(FINAL).exists());
+        assert!(matches!(discard(d.parent().unwrap()), Err(SessionError::NotQuarantined(_))));
     }
 
     #[test]

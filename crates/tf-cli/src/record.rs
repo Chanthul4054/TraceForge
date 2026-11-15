@@ -64,17 +64,6 @@ impl From<std::io::Error> for RecordError {
     }
 }
 
-fn redact(red: &mut Redactor, event: &mut Event) {
-    match event {
-        Event::Exchange(e) => red.exchange(e),
-        Event::Action(a) => red.action(a),
-        Event::Navigation { url } => *url = red.url(url),
-        Event::SessionStarted { target_url, .. } => *target_url = red.url(target_url),
-        Event::Warning { detail, .. } => *detail = red.text(detail),
-        Event::SessionEnded { .. } => {}
-    }
-}
-
 /// Record until `drive` completes or the browser goes away, then finalise the session.
 /// `drive` is the user (the CLI waits for Ctrl+C) or a test script.
 pub async fn record<F, Fut>(opts: RecordOptions, drive: F) -> Result<Outcome, RecordError>
@@ -109,7 +98,7 @@ where
                     reason = *r;
                 }
                 seq += 1;
-                redact(&mut redactor, &mut event);
+                redactor.event(&mut event);
                 match &event {
                     Event::Exchange(e) => if let Some(why) = tf_analyze::replay_blocker(e) { replay_blockers.push((format!("{} {}", e.method, e.url), why)); },
                     Event::Warning { code: WarningCode::WebSocketNotRecorded, .. } => websockets += 1,
@@ -122,6 +111,9 @@ where
                     failed.get_or_insert(e);
                     handle.stop();
                 }
+                // A secret that was just named may be in records already on disk: scrub them now, not only at
+                // the end, so a recorder that dies leaves as little as possible behind.
+                writer.rescrub_if_due(&mut redactor);
             }
             _ = &mut drive, if driving => {
                 driving = false;

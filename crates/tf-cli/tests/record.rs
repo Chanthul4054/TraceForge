@@ -136,11 +136,13 @@ async fn final_scrub_removes_a_secret_written_before_it_was_labelled() {
         tokio::time::sleep(Duration::from_millis(700)).await;
         *sb.lock().unwrap() = Some(std::fs::read_to_string(live.session_dir.join(PARTIAL)).unwrap().contains(LOW));
         p.eval(&post("password")).await; // now it is named
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // Day 2: the partial file is scrubbed as soon as the secret is named, not only at finalisation.
+        assert!(!std::fs::read_to_string(live.session_dir.join(PARTIAL)).unwrap().contains(LOW), "still on disk while recording, after it was named");
     })
     .await
     .unwrap();
-    assert_eq!(*seen_before.lock().unwrap(), Some(true), "precondition: the unlabelled secret was on disk before finalisation (this is the documented gap)");
+    assert_eq!(*seen_before.lock().unwrap(), Some(true), "precondition: the unlabelled secret was on disk before anything named it (this is the documented gap)");
     let text = std::fs::read_to_string(&o.session_file).unwrap();
     assert!(!text.contains(LOW), "final scrub must remove it from the portable artifact");
     assert!(text.contains("comment") && load_session(&o.session_dir).is_ok());
@@ -224,6 +226,20 @@ async fn killed_recorder_leaves_a_quarantined_session_and_the_next_start_cleans_
     assert!(matches!(load_session(&session), Err(SessionError::Quarantined(_))), "the earlier session stays quarantined");
     let new_session = stdout.lines().find_map(|l| l.strip_prefix("session: ")).map(PathBuf::from).unwrap();
     assert!(load_session(new_session.parent().unwrap()).unwrap().len() > 3);
+
+    // Day 2 increment 3: the interrupted recording can be recovered, and only an interrupted one can be discarded.
+    let dir = session.to_string_lossy().into_owned();
+    let refused = traceforge(&["discard", &new_session.parent().unwrap().to_string_lossy()]).output().unwrap();
+    assert!(!refused.status.success() && new_session.exists(), "a finished session must not be deletable with `discard`");
+    let rec = traceforge(&["recover", &dir]).output().unwrap();
+    println!("--- recover ---\n{}", String::from_utf8_lossy(&rec.stdout));
+    assert!(rec.status.success(), "{}", String::from_utf8_lossy(&rec.stderr));
+    let recs = load_session(&session).unwrap();
+    assert!(matches!(recs.last().unwrap().event, Event::SessionEnded { reason: EndReason::Interrupted }));
+    assert!(recs.iter().any(|r| matches!(r.event, Event::Warning { code: WarningCode::RecoveredSession, .. })));
+    assert!(recs.iter().any(|r| matches!(r.event, Event::Exchange(_))), "the recorded traffic survives");
+    assert_eq!(scan(&data, &seeds()), Vec::<String>::new());
+    assert!(!traceforge(&["recover", &dir]).output().unwrap().status.success(), "nothing left to recover");
 }
 
 #[test]

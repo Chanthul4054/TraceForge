@@ -605,6 +605,15 @@ A security, reliability or performance requirement is **not done** until it has 
 | 2026-11-15 | Stability of increments 1 and 2 | `cargo test -p tf-capture --test actions --test locators`, 8 times | 8 of 8 runs, 7 of 7 tests each |
 | 2026-11-15 | Full workspace suite after increment 2 | `cargo test --workspace` | 122 passed, 0 failed |
 
+| 2026-11-15 | **Day 2 increment 3**: a secret named after it was written in the clear is scrubbed from the partial file while still recording (rewrites spaced by ten times their own cost) | `cargo test -p tf-cli --lib rescrub` and `cargo test -p tf-cli --lib rewrites` | passed |
+| 2026-11-15 | The same through the browser: unlabelled secret on disk, then named, then absent from the partial file before the recording ends | `cargo test -p tf-cli --test record final_scrub -- --nocapture` | passed |
+| 2026-11-15 | `recover`: interrupted recording rebuilt with a fresh two-pass redaction, torn last line dropped, attribution applied, flagged `recovered_session`, ended `interrupted` | `cargo test -p tf-cli --lib recover_rebuilds` | passed |
+| 2026-11-15 | **Limit, demonstrated:** a recorder killed between naming a secret and scrubbing the file leaves a clear copy that recovery cannot find (the dead recorder's memory is gone). This is why recovered sessions are flagged | `cargo test -p tf-cli --lib gap_recovery` | passed (asserts the gap) |
+| 2026-11-15 | `discard` deletes only an interrupted recording and only the recorder's own files; refuses finished sessions and other directories | `cargo test -p tf-cli --lib discard` | passed |
+| 2026-11-15 | Through the binary: recorder killed, `traceforge recover` yields a loadable flagged session with the recorded traffic, seeded-secret scan of the data directory finds nothing, `discard` refuses a finished session | `cargo test -p tf-cli --test record killed -- --nocapture` | passed; 0 hits |
+| 2026-11-15 | Redactor raises a rewrite only for secrets learned from a name or shape, once | `cargo test -p tf-redact backlog` | passed |
+| 2026-11-15 | Full workspace suite after increment 3 | `cargo test --workspace` | 128 passed, 0 failed |
+
 **Not yet evidenced** (not done): A13 page load with a robust margin (7 of 8 idle runs pass, median +9.2 ms); A1 and A2 on reference applications; A28 generator half; A18 event-loss bound; A3–A8, A10–A12, A15–A17, A19, A20 (later days).
 
 <!-- ledger rows -->

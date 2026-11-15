@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 use traceforge::record::{record, RecordOptions};
 
-const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]";
+const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]\n       traceforge recover <session-dir>   rebuild a session from an interrupted recording\n       traceforge discard <session-dir>   delete an interrupted recording";
 
 struct Args {
     url: String,
@@ -12,7 +12,8 @@ struct Args {
     duration: Option<Duration>,
 }
 
-// shortcut: hand-rolled parsing for one command; switch to clap when a second command arrives.
+// shortcut: hand-rolled parsing; three commands with at most three options do not need a parser library.
+// Switch to clap when options start to differ per command.
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if args.next().as_deref() != Some("record") {
         return Err(USAGE.into());
@@ -38,7 +39,27 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match parse(std::env::args().skip(1)) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, dir] = argv.as_slice() {
+        let dir = std::path::Path::new(dir);
+        let done = match cmd.as_str() {
+            "recover" => Some(traceforge::session::recover(dir).map(|p| format!("recovered: {}\nThis session was rebuilt without the recorder's memory of the secrets it had seen. Review it before sharing it.", p.display()))),
+            "discard" => Some(traceforge::session::discard(dir).map(|()| format!("deleted the interrupted recording in {}", dir.display()))),
+            _ => None,
+        };
+        match done {
+            Some(Ok(msg)) => {
+                println!("{msg}");
+                return ExitCode::SUCCESS;
+            }
+            Some(Err(e)) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            None => {}
+        }
+    }
+    let args = match parse(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -74,7 +95,7 @@ async fn main() -> ExitCode {
                 println!("removed {} browser profile(s) left behind by an interrupted run", o.stale_profiles_removed);
             }
             for q in &o.quarantined {
-                println!("quarantined (interrupted before finalisation, not usable): {}", q.display());
+                println!("quarantined (interrupted before finalisation, not usable): {}\n  traceforge recover \"{}\"   or   traceforge discard \"{}\"", q.display(), q.display(), q.display());
             }
             println!("stopped: {:?}", o.reason);
             println!("{} records, {} API exchanges, body states {:?}", o.records, o.stats.api_closed, o.stats.body_states);

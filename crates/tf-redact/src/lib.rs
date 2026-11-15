@@ -12,7 +12,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use tf_model::{Action, Exchange, Headers};
+use tf_model::{Action, Exchange, Headers, Event};
 
 /// A serialized record that has passed the redactor. The field is private: there is no other constructor.
 pub struct Redacted(String);
@@ -74,6 +74,8 @@ pub struct Redactor {
     ids: HashMap<String, usize>,
     known: Vec<(String, String)>, // (literal to hunt, placeholder)
     hunted: HashSet<String>,      // the literals in `known`, so a duplicate check does not scan the list
+    /// A secret was learned from a name or a shape, so text written earlier may hold it in the clear.
+    backlog: bool,
     /// One-pass matcher over `known[..indexed]`. The newest few literals (`known[indexed..]`) are searched
     /// one by one and folded into the matcher in batches, so neither many secrets (a per-secret search made
     /// a 30-minute session cost most of a CPU core and 400 s to finalise) nor a steady trickle of new ones
@@ -101,6 +103,7 @@ impl Redactor {
             ids: HashMap::new(),
             known: Vec::new(),
             hunted: HashSet::new(),
+            backlog: false,
             matcher: None,
             indexed: 0,
             key_re: r(r"(?i)passw|pwd|secret|token|api[-_]?key|authorization|credential|session[-_]?id|^sid$|cookie|csrf|xsrf|signature|private[-_]?key|ssn|card[-_]?num|cvv|^otp$|^pin$"),
@@ -120,6 +123,26 @@ impl Redactor {
         }
     }
 
+    /// True once after a secret was learned that earlier output may contain in the clear.
+    pub fn take_backlog(&mut self) -> bool {
+        std::mem::take(&mut self.backlog)
+    }
+    pub fn has_backlog(&self) -> bool {
+        self.backlog
+    }
+
+    /// Rule-based redaction of one event, whatever its kind.
+    pub fn event(&mut self, event: &mut Event) {
+        match event {
+            Event::Exchange(e) => self.exchange(e),
+            Event::Action(a) => self.action(a),
+            Event::Navigation { url } => *url = self.url(url),
+            Event::SessionStarted { target_url, .. } => *target_url = self.url(target_url),
+            Event::Warning { detail, .. } => *detail = self.text(detail),
+            Event::SessionEnded { .. } => {}
+        }
+    }
+
     pub fn secrets_seen(&self) -> usize {
         self.ids.len()
     }
@@ -130,6 +153,7 @@ impl Redactor {
         let id = *self.ids.entry(value.to_string()).or_insert(n);
         let ph = format!("{{{{secret:{id}}}}}");
         if value.len() >= MIN_TRACK && id == n {
+            self.backlog = true;
             let js = serde_json::to_string(value).unwrap();
             for v in [value.to_string(), pct(value), b64(value), js[1..js.len() - 1].to_string()] {
                 if !self.hunted.insert(v.clone()) {
@@ -204,7 +228,12 @@ impl Redactor {
             .into_owned();
         out = user_re.replace_all(&out, |c: &Captures| format!("://{}:{}@", &c[1], self.ph(&c[2]))).into_owned();
         // Layer 2: conservative default for values nothing above recognised.
-        opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned()
+        // A value recognised by its look alone was recognised the same way wherever it appeared before:
+        // it does not, by itself, call for rewriting what is already on disk.
+        let backlog = self.backlog;
+        let out = opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned();
+        self.backlog = backlog;
+        out
     }
 
     pub fn url(&mut self, u: &str) -> String {
@@ -442,6 +471,16 @@ mod tests {
         clean(&serde_json::to_string(&a).unwrap());
         assert!(!a.locators[0].verified(), "a redacted locator must not be offered for generation");
         assert_eq!(a.locators[1], loc("Save"), "an ordinary locator is untouched");
+    }
+    #[test] fn backlog_is_raised_by_named_secrets_only() {
+        let mut r = Redactor::new();
+        r.body("application/json", &json!({"id": "3f2a9c1e-77aa-4b1c-9d0e-5a6b7c8d9e0f", "note": "hello"}).to_string());
+        assert!(!r.take_backlog(), "a value caught by its look was caught everywhere it appeared");
+        r.body("application/json", &json!({"password": LOW}).to_string());
+        assert!(r.take_backlog(), "a value learned from its name may sit unredacted in earlier output");
+        assert!(!r.take_backlog(), "reported once");
+        r.body("application/json", &json!({"password": LOW}).to_string());
+        assert!(!r.take_backlog(), "a secret already known is not news");
     }
     #[test] fn placeholders_are_stable() { let mut r = Redactor::new(); let a = r.header("x-api-key", S); let b = r.body("", &json!({"token": S}).to_string()); assert!(b.contains(&a)); }
     #[test] fn sealed_output_is_valid_json() { let mut r = learned(); let s = r.seal(&json!({"a": S, "b": [S, {"c": S}]})); assert!(serde_json::from_str::<Value>(s.as_str()).is_ok()); clean(s.as_str()); }

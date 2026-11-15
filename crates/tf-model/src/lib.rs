@@ -48,6 +48,10 @@ pub enum WarningCode {
     /// A generated step for it would be a guess, so there must be none without a human choosing a locator.
     LocatorUnverified,
     UnsupportedFeature,
+    /// The session was rebuilt from an interrupted recording. Its final redaction pass ran without the
+    /// recorder's memory of the secrets it had seen, so it gives a weaker guarantee and must not be exported
+    /// without review.
+    RecoveredSession,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ pub enum EndReason {
     BrowserClosed,
     BrowserCrashed,
     BrowserUnresponsive,
+    /// The recorder itself died. Written by recovery, never by a recorder.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
