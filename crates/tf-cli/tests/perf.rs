@@ -75,7 +75,7 @@ async fn budgets_page_load_and_per_api_call() {
         let out: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
         let cold: Arc<Mutex<Vec<f64>>> = Arc::default();
         let (o2, c2, u) = (out.clone(), cold.clone(), url.clone());
-        let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: url.clone(), data_dir: temp_root(&format!("perf-rec{round}")) }, |live| async move {
+        let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: url.clone(), data_dir: temp_root(&format!("perf-rec{round}")), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
             let rec = Page { cdp: live.cdp.clone(), session: live.page.clone() };
             rec.wait_for("document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
             for i in 0..RUNS + 3 {
@@ -119,7 +119,7 @@ async fn soak_recording() {
     let started = Instant::now();
     let drive_done: Arc<Mutex<Option<Instant>>> = Arc::default();
     let dd = drive_done.clone();
-    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", data_dir: temp_root("soak") }, |live| async move {
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", data_dir: temp_root("soak"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
         let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
         p.wait_for("document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
         p.eval("window.__burstSize = 2000").await;

@@ -2,7 +2,7 @@
 //!
 //! Events leave this module unredacted, in memory only. Redaction and persistence are the caller's job.
 use crate::browser::Browser;
-use crate::cdp::{Cdp, CdpError};
+use crate::cdp::{Cdp, CdpError, EVENT_QUEUE};
 use crate::network::{now_ms, BodyResult, Captured, Network, Stats};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +39,26 @@ pub struct Options {
     pub headless: bool,
     pub url: String,
     pub profiles_root: PathBuf,
+    pub limits: Limits,
+}
+
+/// Bounds on what the recorder holds in memory. Every queue is bounded. A full queue makes the stage before it
+/// wait, back to the browser; nothing is dropped. The one thing that is given up, explicitly, is a response
+/// body that finds no room within `BODY_TIMEOUT`: it is recorded as unavailable and reported as a replay blocker.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Browser events waiting for the capture loop.
+    pub event_queue: usize,
+    /// Captured events waiting for the consumer (redaction and disk).
+    pub out_queue: usize,
+    /// Response body text held at once, from copy to written record.
+    pub body_bytes: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        // 128 MB: 64 responses of undeclared length can be copied at once before the next one waits.
+        Limits { event_queue: EVENT_QUEUE, out_queue: 1024, body_bytes: 128 << 20 }
+    }
 }
 
 #[derive(Debug)]
@@ -72,7 +92,7 @@ pub struct Handle {
     pub page: String,
     pub browser_pid: u32,
     /// Ends after `SessionEnded`.
-    pub events: mpsc::UnboundedReceiver<Captured>,
+    pub events: mpsc::Receiver<Captured>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Stats>,
 }
@@ -93,7 +113,7 @@ impl Handle {
 pub async fn start(opts: Options) -> Result<Handle, StartError> {
     let mut browser = Browser::launch(&opts.chrome, opts.headless, &opts.profiles_root)?;
     let browser_pid = browser.pid();
-    let (cdp, events) = Cdp::connect(browser.to_browser.take().expect("fresh browser"), browser.from_browser.take().expect("fresh browser"));
+    let (cdp, events) = Cdp::connect_with(browser.to_browser.take().expect("fresh browser"), browser.from_browser.take().expect("fresh browser"), opts.limits.event_queue);
 
     let version = cdp.call("Browser.getVersion", json!({}), None).await?;
     let targets = cdp.call("Target.getTargets", json!({}), None).await?;
@@ -118,15 +138,16 @@ pub async fn start(opts: Options) -> Result<Handle, StartError> {
     }
     cdp.call("Target.setDiscoverTargets", json!({"discover": true}), None).await?;
 
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let _ = out_tx.send(Captured {
+    let (out_tx, out_rx) = mpsc::channel(opts.limits.out_queue.max(1));
+    let _ = out_tx.try_send(Captured {
+        hold: None,
         wall_ms: now_ms(),
         event: Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: version["product"].as_str().unwrap_or("").into(), target_url: opts.url.clone(), locator_engine: format!("playwright {}", ENGINE_VERSION.trim()) },
     });
     cdp.call("Page.navigate", json!({"url": opts.url}), s).await?;
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    let task = tokio::spawn(run(browser, cdp.clone(), page.clone(), events, out_tx, stop_rx));
+    let task = tokio::spawn(run(browser, cdp.clone(), page.clone(), events, out_tx, stop_rx, opts.limits.body_bytes));
     Ok(Handle { cdp, page, browser_pid, events: out_rx, stop: Some(stop_tx), task })
 }
 
@@ -181,8 +202,8 @@ impl Actions {
             net.end_dispatch(p.action.id, clean);
             self.last = Some((p.page_id, p.action.id));
             let unverified = p.action.locator().is_none().then(|| Event::Warning { code: WarningCode::LocatorUnverified, detail: format!("action {}", p.action.id) });
-            out.push(Captured { wall_ms: p.wall_ms, event: Event::Action(p.action) });
-            out.extend(unverified.map(|event| Captured { wall_ms: p.wall_ms, event }));
+            out.push(Captured { hold: None, wall_ms: p.wall_ms, event: Event::Action(p.action) });
+            out.extend(unverified.map(|event| Captured { hold: None, wall_ms: p.wall_ms, event }));
         }
     }
     fn end_resumed(&mut self, clean: bool, net: &mut Network) {
@@ -210,7 +231,7 @@ impl Actions {
         match msg.kind.as_str() {
             "doc" if msg.top => {
                 self.finish(false, net, out);
-                out.push(Captured { wall_ms: msg.t, event: Event::Navigation { url: msg.url } });
+                out.push(Captured { hold: None, wall_ms: msg.t, event: Event::Navigation { url: msg.url } });
             }
             "doc" => {}
             "engine" => return true,
@@ -266,27 +287,44 @@ impl Actions {
                 }
             }
             // Something the user did that is not recorded. Say so; a generated test would silently skip it.
-            "unsupported" => out.push(Captured { wall_ms: msg.t, event: Event::Warning { code: WarningCode::UnsupportedFeature, detail: msg.name.chars().take(80).collect() } }),
+            "unsupported" => out.push(Captured { hold: None, wall_ms: msg.t, event: Event::Warning { code: WarningCode::UnsupportedFeature, detail: msg.name.chars().take(80).collect() } }),
             _ => net.stats.rejected_page_messages += 1,
         }
         false
     }
 }
 
-async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::UnboundedReceiver<Value>, out_tx: mpsc::UnboundedSender<Captured>, mut stop: oneshot::Receiver<()>) -> Stats {
-    let (body_tx, mut body_rx) = mpsc::unbounded_channel::<BodyResult>();
-    let mut net = Network::new(cdp.clone(), page.clone(), body_tx);
+/// Hand events to the consumer in order. A full queue makes the capture wait: nothing is dropped, and the wait
+/// is counted. Returns true if it had to wait (the caller then knows it was not listening to the browser).
+async fn deliver(out: &mut Vec<Captured>, tx: &mpsc::Sender<Captured>, stats: &mut Stats) -> bool {
+    let mut waited = false;
+    for c in out.drain(..) {
+        if let Err(mpsc::error::TrySendError::Full(c)) = tx.try_send(c) {
+            let since = Instant::now();
+            let _ = tx.send(c).await; // an error means the consumer is gone: nothing left to deliver to
+            stats.backpressure_waits += 1;
+            stats.backpressure_ms += since.elapsed().as_millis() as u64;
+            waited = true;
+        }
+    }
+    waited
+}
+
+async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Receiver<Value>, out_tx: mpsc::Sender<Captured>, mut stop: oneshot::Receiver<()>, body_bytes: usize) -> Stats {
+    // Bounded by the body budget in practice (each result holds its room); the bound here caps the rest.
+    let (body_tx, mut body_rx) = mpsc::channel::<BodyResult>(256);
+    let mut net = Network::new(cdp.clone(), page.clone(), body_tx, body_bytes);
     let mut actions = Actions { pending: None, next_id: 0, last: None, resumed: None };
     let mut out: Vec<Captured> = Vec::new();
 
     // Heartbeat: a browser that is alive but hung sends no events and closes no pipe.
-    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<()>();
+    let (pong_tx, mut pong_rx) = mpsc::channel::<()>(1);
     let hb = cdp.clone();
     let heartbeat = tokio::spawn(async move {
         loop {
             tokio::time::sleep(HEARTBEAT_EVERY).await;
             match hb.call_with("Browser.getVersion", json!({}), None, HEARTBEAT_TIMEOUT).await {
-                Ok(_) => { if pong_tx.send(()).is_err() { return; } }
+                Ok(_) => { if matches!(pong_tx.try_send(()), Err(mpsc::error::TrySendError::Closed(()))) { return; } }
                 Err(CdpError::Closed) => return,
                 Err(_) => {}
             }
@@ -334,30 +372,38 @@ async fn run(mut browser: Browser, cdp: Cdp, page: String, mut events: mpsc::Unb
                             net.on_navigation(p["frame"]["loaderId"].as_str().unwrap_or(""), &mut out);
                         }
                         // Frames are not recorded and cannot be replayed: say so instead of staying silent.
-                        "Network.webSocketCreated" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: p["url"].as_str().unwrap_or("").into() } }),
-                        "Inspector.targetCrashed" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::RendererCrashed, detail: String::new() } }),
+                        "Network.webSocketCreated" => out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::Warning { code: WarningCode::WebSocketNotRecorded, detail: p["url"].as_str().unwrap_or("").into() } }),
+                        "Inspector.targetCrashed" => out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::Warning { code: WarningCode::RendererCrashed, detail: String::new() } }),
                         // A cross-origin frame is a separate target this session does not see: say so.
-                        "Target.targetCreated" if p["targetInfo"]["type"] == "iframe" => out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::CrossOriginFrame, detail: p["targetInfo"]["url"].as_str().unwrap_or("").into() } }),
+                        "Target.targetCreated" if p["targetInfo"]["type"] == "iframe" => out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::Warning { code: WarningCode::CrossOriginFrame, detail: p["targetInfo"]["url"].as_str().unwrap_or("").into() } }),
                         _ => net.on_event(method, p, &mut out),
                     }
                 }
             },
         }
-        for c in out.drain(..) {
-            let _ = out_tx.send(c);
+        if deliver(&mut out, &out_tx, &mut net.stats).await {
+            // While it waited for the consumer it was not listening: silence in that time says nothing about the browser.
+            last_pong = Instant::now();
         }
     };
 
     heartbeat.abort();
+    // Nothing reads browser events from here on. Closed, so the pipe reader discards them instead of waiting
+    // on a full queue, which would also hold back the reply to `Browser.close` below.
+    events.close();
     while let Ok(b) = body_rx.try_recv() {
         net.on_body(b, &mut out);
     }
     actions.finish(false, &mut net, &mut out);
     net.close_all(&mut out);
-    out.push(Captured { wall_ms: now_ms(), event: Event::SessionEnded { reason } });
-    for c in out.drain(..) {
-        let _ = out_tx.send(c);
+    let s = &net.stats;
+    if s.backpressure_ms >= 1000 || s.bodies_overloaded > 0 {
+        let detail = format!("waited {} ms in total for the writer ({} waits); {} response bodies waited for memory; {} could not be held and are not recorded", s.backpressure_ms, s.backpressure_waits, s.body_budget_waits, s.bodies_overloaded);
+        out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::Warning { code: WarningCode::RecorderOverloaded, detail } });
     }
+    out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::SessionEnded { reason } });
+    // Graceful shutdown: everything already captured is delivered, however long the consumer takes.
+    deliver(&mut out, &out_tx, &mut net.stats).await;
     drop(out_tx);
 
     if reason == EndReason::Stopped {

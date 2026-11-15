@@ -26,8 +26,8 @@ pub struct Session {
 impl Session {
     pub async fn start(name: &str, server: &Server) -> Session {
         let _gate = GATE.acquire().await.unwrap();
-        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name) }).await.unwrap();
-        let (_, closed) = tokio::sync::mpsc::unbounded_channel();
+        let mut h = start(Options { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", profiles_root: temp_root(name), limits: Default::default() }).await.unwrap();
+        let (_, closed) = tokio::sync::mpsc::channel(1);
         let mut events = std::mem::replace(&mut h.events, closed);
         let log: Log = Arc::default();
         let l = log.clone();

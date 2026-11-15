@@ -79,7 +79,7 @@ async fn main() -> ExitCode {
         }
     };
     let duration = args.duration;
-    let result = record(RecordOptions { chrome, headless: args.headless, url: args.url.clone(), data_dir: args.out }, |live| async move {
+    let result = record(RecordOptions { chrome, headless: args.headless, url: args.url.clone(), data_dir: args.out, limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
         println!("recording {} (browser pid {})", args.url, live.browser_pid);
         println!("session directory: {}", live.session_dir.display());
         println!("press Ctrl+C or close the browser to stop");
@@ -105,6 +105,9 @@ async fn main() -> ExitCode {
                 for (what, why) in o.replay_blockers.iter().take(20) {
                     println!("  {what}: {why}");
                 }
+            }
+            if o.stats.backpressure_ms >= 1000 || o.stats.bodies_overloaded > 0 {
+                println!("the recorder could not keep up: the browser was made to wait {} ms in total; {} response bodies could not be held and are not recorded", o.stats.backpressure_ms, o.stats.bodies_overloaded);
             }
             if o.websockets > 0 {
                 println!("{} WebSocket connection(s) were opened; WebSocket traffic is not recorded", o.websockets);

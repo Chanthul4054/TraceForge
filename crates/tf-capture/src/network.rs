@@ -3,6 +3,8 @@
 //! * Bodies are copied while the response is paused by the Fetch domain. Each copy is its own task with a
 //!   timeout and a cancel signal, and it always continues the request, so a stalled body cannot block
 //!   the page, other exchanges, or the recorder.
+//! * Bodies held in memory are bounded by a byte budget: a copy waits for room before it starts, and gives the
+//!   room back when the consumer has dealt with the record that carries the body.
 //! * An exchange is closed exactly once and records how: Chrome does not report completion for bodies the
 //!   page never reads, nor for requests of a document that was navigated away.
 use crate::cdp::{Cdp, CdpError};
@@ -11,7 +13,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use tf_model::*;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 /// How long one body copy may take. Past this the body is recorded as unavailable. The page is not
 /// affected either way: Chrome hands it the response when the body is complete (see `copy_body`).
@@ -21,12 +24,28 @@ pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const UNREAD_SILENCE: Duration = Duration::from_millis(300);
 /// How long a finished body copy waits for its exchange to be announced before it is discarded.
 const ORPHAN_BODY_TTL: Duration = Duration::from_secs(60);
+/// Reason recorded for a body that found no room in the body budget within `BODY_TIMEOUT`.
+pub const OVERLOADED: &str = "recorder overloaded: no room to hold the body";
+/// The body budget is counted in KiB so that it fits the semaphore's 32-bit permits.
+fn kib(bytes: usize) -> u32 {
+    bytes.div_ceil(1024).clamp(1, u32::MAX as usize) as u32
+}
 
 /// An event ready to be redacted and written. Not yet redacted: must not be persisted as is.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Captured {
     pub wall_ms: f64,
     pub event: Event,
+    /// Room in the body budget, held for as long as this value lives. The consumer gives it back simply by
+    /// dropping the value once the record is written.
+    #[allow(dead_code)] // never read: it works by being dropped
+    pub(crate) hold: Option<OwnedSemaphorePermit>,
+}
+impl Clone for Captured {
+    /// A copy does not hold budget: only the original stands for the memory that was reserved.
+    fn clone(&self) -> Self {
+        Captured { wall_ms: self.wall_ms, event: self.event.clone(), hold: None }
+    }
 }
 
 pub fn now_ms() -> f64 {
@@ -82,6 +101,10 @@ pub struct BodyResult {
     pub network_id: String,
     pub state: BodyState,
     pub text: Option<String>,
+    /// Room reserved for `text` in the body budget.
+    pub hold: Option<OwnedSemaphorePermit>,
+    /// The copy had to wait for room before it could start.
+    pub waited: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -96,6 +119,12 @@ pub struct Stats {
     pub rejected_page_messages: usize,
     /// Documents that asked for and were sent the locator engine.
     pub engine_loads: usize,
+    /// Times the capture had to wait because the consumer's queue was full, and for how long in total.
+    pub backpressure_waits: usize,
+    pub backpressure_ms: u64,
+    /// Body copies that had to wait for room in the body budget, and those that never got it.
+    pub body_budget_waits: usize,
+    pub bodies_overloaded: usize,
     /// Slowest locator generation the page reported, in ms.
     pub locator_ms_max: f64,
 }
@@ -138,20 +167,24 @@ pub struct Network {
     /// Finished copies waiting for their exchange to close, with the time they arrived.
     /// A copy can finish BEFORE `requestWillBeSent` for the same request has been seen: the two come from
     /// different Chrome processes and their order is not guaranteed. So an unknown id is kept, not dropped.
-    bodies: HashMap<String, (BodyState, Option<String>, Instant)>,
+    bodies: HashMap<String, (BodyState, Option<String>, Instant, Option<OwnedSemaphorePermit>)>,
     /// Copies in flight: sending on (or dropping) the channel cancels the copy.
     copying: HashMap<String, oneshot::Sender<()>>,
     extra_req: HashMap<String, Headers>,
     extra_res: HashMap<String, Headers>,
-    body_tx: mpsc::UnboundedSender<BodyResult>,
+    body_tx: mpsc::Sender<BodyResult>,
+    budget: Arc<Semaphore>,
     /// The action whose dispatch is in progress, per the browser's event order.
     dispatching: Option<u64>,
     pub stats: Stats,
 }
 
 impl Network {
-    pub fn new(cdp: Cdp, session: String, body_tx: mpsc::UnboundedSender<BodyResult>) -> Network {
-        Network { cdp, session, open: HashMap::new(), bodies: HashMap::new(), copying: HashMap::new(), extra_req: HashMap::new(), extra_res: HashMap::new(), body_tx, dispatching: None, stats: Stats::default() }
+    /// `body_bytes`: how much response body text the recorder may hold at once, from copy to written record.
+    pub fn new(cdp: Cdp, session: String, body_tx: mpsc::Sender<BodyResult>, body_bytes: usize) -> Network {
+        // Never smaller than one body, or a copy could wait for room that cannot exist.
+        let budget = Arc::new(Semaphore::new(kib(body_bytes.max(MAX_BODY)) as usize));
+        Network { cdp, session, open: HashMap::new(), bodies: HashMap::new(), copying: HashMap::new(), extra_req: HashMap::new(), extra_res: HashMap::new(), body_tx, budget, dispatching: None, stats: Stats::default() }
     }
 
     /// The browser reported that an action started dispatching. Requests reported from now until
@@ -258,7 +291,13 @@ impl Network {
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 self.copying.insert(network_id.clone(), cancel_tx);
                 self.stats.copies_started += 1;
-                tokio::spawn(copy_body(self.cdp.clone(), self.session.clone(), fetch_id, network_id, cancel_rx, self.body_tx.clone()));
+                // Reserve what the response declares. Without a declared length (chunked responses, which are
+                // common) reserve the most a body may be: reserving less and asking for the rest later either
+                // deadlocks (copies wait on one another) or lets bodies pile up outside the budget. Both were
+                // tried and measured. The reservation shrinks to the real size as soon as the body is here.
+                let declared = p["responseHeaders"].as_array().and_then(|a| a.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-length")))).and_then(|h| h["value"].as_str()).and_then(|v| v.trim().parse::<usize>().ok());
+                let need = kib(declared.unwrap_or(MAX_BODY).min(MAX_BODY));
+                tokio::spawn(copy_body(self.cdp.clone(), self.session.clone(), fetch_id, network_id, need, self.budget.clone(), cancel_rx, self.body_tx.clone()));
             }
             other => {
                 if let Plan::Skip(state) = other {
@@ -266,7 +305,7 @@ impl Network {
                     if let Some(o) = self.open.get_mut(&network_id) {
                         o.streaming = true;
                     }
-                    self.bodies.insert(network_id, (state, None, Instant::now()));
+                    self.bodies.insert(network_id, (state, None, Instant::now(), None));
                 }
                 let _ = self.cdp.notify("Fetch.continueRequest", json!({"requestId": fetch_id}), Some(&self.session));
             }
@@ -275,14 +314,16 @@ impl Network {
 
     pub fn on_body(&mut self, r: BodyResult, out: &mut Vec<Captured>) {
         self.copying.remove(&r.network_id);
+        self.stats.body_budget_waits += r.waited as usize;
+        self.stats.bodies_overloaded += matches!(&r.state, BodyState::Unavailable { reason } if reason == OVERLOADED) as usize;
         if matches!(&r.state, BodyState::Unavailable { reason } if reason == "timeout") {
             self.stats.copy_timeouts += 1;
             let url = self.open.get(&r.network_id).map(|o| o.url.clone()).unwrap_or_default();
-            out.push(Captured { wall_ms: now_ms(), event: Event::Warning { code: WarningCode::BodyCopyTimeout, detail: url } });
+            out.push(Captured { hold: None, wall_ms: now_ms(), event: Event::Warning { code: WarningCode::BodyCopyTimeout, detail: url } });
         }
         // Kept even if the exchange is not open: it may not have been announced yet (see `bodies`).
         // If it already closed, `sweep` discards the leftover.
-        self.bodies.insert(r.network_id, (r.state, r.text, Instant::now()));
+        self.bodies.insert(r.network_id, (r.state, r.text, Instant::now(), r.hold));
     }
 
     /// Close responses the page is not going to finish reading. Call on a timer.
@@ -329,9 +370,11 @@ impl Network {
             o.res_headers.extend(h);
         }
         let copied = self.bodies.remove(&o.id);
+        let mut hold = None;
         let (body, res_body) = if !is_api(&o.rtype) {
             (BodyState::NotRecorded, None)
-        } else if let Some((state, text, _)) = copied {
+        } else if let Some((state, text, _, room)) = copied {
+            hold = room;
             (state, text)
         } else if let Some(cancel) = self.copying.remove(&o.id) {
             let _ = cancel.send(());
@@ -349,6 +392,7 @@ impl Network {
             *self.stats.completions.entry(tag(&completion, "how")).or_default() += 1;
         }
         out.push(Captured {
+            hold,
             wall_ms: o.wall_ms,
             event: Event::Exchange(Exchange {
                 request_id: o.id, resource_type: o.rtype, method: o.method, url: o.url, req_headers: o.req_headers, req_body: o.post,
@@ -365,10 +409,23 @@ impl Network {
 /// Known limit (measured, see tests/capture.rs): once Chrome has been asked for the body, it delivers the
 /// response to the page only when the whole body has arrived, even after this task gives up and continues.
 /// The timeout therefore protects the recorder, not the page.
-async fn copy_body(cdp: Cdp, session: String, fetch_id: Value, network_id: String, cancel: oneshot::Receiver<()>, done: mpsc::UnboundedSender<BodyResult>) {
+async fn copy_body(cdp: Cdp, session: String, fetch_id: Value, network_id: String, need: u32, budget: Arc<Semaphore>, cancel: oneshot::Receiver<()>, done: mpsc::Sender<BodyResult>) {
     let unavailable = |reason: &str| (BodyState::Unavailable { reason: reason.into() }, None);
-    let (state, text) = tokio::select! {
-        r = cdp.call_with("Fetch.getResponseBody", json!({"requestId": fetch_id}), Some(&session), BODY_TIMEOUT) => match r {
+    let (mut hold, mut waited) = (None, false);
+    let copy = async {
+        // Room first. While this waits the response stays paused, so the page waits too: that is the
+        // backpressure. It is bounded like the copy itself; past the bound the body is given up, explicitly.
+        let mut room = match budget.clone().try_acquire_many_owned(need) {
+            Ok(room) => room,
+            Err(_) => {
+                waited = true;
+                match tokio::time::timeout(BODY_TIMEOUT, budget.acquire_many_owned(need)).await {
+                    Ok(Ok(room)) => room,
+                    _ => return unavailable(OVERLOADED),
+                }
+            }
+        };
+        let (state, text) = match cdp.call_with("Fetch.getResponseBody", json!({"requestId": fetch_id}), Some(&session), BODY_TIMEOUT).await {
             Ok(v) => {
                 let raw = v["body"].as_str().unwrap_or("");
                 let text = if v["base64Encoded"] == true {
@@ -385,13 +442,22 @@ async fn copy_body(cdp: Cdp, session: String, fetch_id: Value, network_id: Strin
             Err(CdpError::Timeout { .. }) => unavailable("timeout"),
             Err(CdpError::Closed) => unavailable("browser closed"),
             Err(CdpError::Protocol { message, .. }) => unavailable(&message),
-        },
+        };
+        // Now the size is known: keep exactly the room the body takes (never more than was reserved, because
+        // a body over `MAX_BODY` is not kept at all).
+        let Some(t) = &text else { return (state, None) };
+        let actual = kib(t.len()).min(need);
+        hold = Some(room.split(actual as usize).unwrap_or(room));
+        (state, text)
+    };
+    let (state, text) = tokio::select! {
+        r = copy => r,
         // Fires on an explicit cancel and also when the sender is dropped.
         _ = cancel => unavailable("cancelled"),
     };
     // Whatever happened above, the page gets its response.
     let _ = cdp.notify("Fetch.continueRequest", json!({"requestId": fetch_id}), Some(&session));
-    let _ = done.send(BodyResult { network_id, state, text });
+    let _ = done.send(BodyResult { network_id, state, text, hold, waited }).await;
 }
 
 #[cfg(test)]
@@ -409,7 +475,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (w, r) = (std::fs::File::create(dir.join("w")).unwrap(), std::fs::File::open(dir.join("w")).unwrap());
         let (cdp, _) = Cdp::connect(w, r);
-        Network::new(cdp, "s".into(), mpsc::unbounded_channel().0)
+        Network::new(cdp, "s".into(), mpsc::channel(1).0, 64 << 20)
     }
     fn will_be_sent(id: &str) -> Value {
         json!({"requestId": id, "type": "Fetch", "wallTime": 1000.0, "timestamp": 5.0, "loaderId": "L", "request": {"method": "GET", "url": "http://a.test/api/x", "headers": {}}})
@@ -423,7 +489,7 @@ mod tests {
     #[test]
     fn body_that_arrives_before_its_request_is_announced_is_kept() {
         let (mut net, mut out) = (network(), Vec::new());
-        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("{\"ok\":1}".into()) }, &mut out);
+        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("{\"ok\":1}".into()), hold: None, waited: false }, &mut out);
         net.sweep(&mut out); // must not discard it
         net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
         net.on_event("Network.responseReceived", &json!({"requestId": "r1", "response": {"status": 200, "headers": {}, "mimeType": "application/json"}}), &mut out);
@@ -433,11 +499,33 @@ mod tests {
         assert!(net.bodies.is_empty(), "the body must be consumed, not left behind");
     }
 
+    /// The room a body takes in the budget is held until the consumer drops the record, and by nothing else.
+    #[test]
+    fn body_budget_is_held_until_the_record_is_dropped() {
+        let (mut net, mut out) = (network(), Vec::new());
+        let all = net.budget.available_permits();
+        let room = net.budget.clone().try_acquire_many_owned(100).unwrap();
+        net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
+        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("x".repeat(100 * 1024)), hold: Some(room), waited: true }, &mut out);
+        net.on_event("Network.loadingFinished", &json!({"requestId": "r1", "timestamp": 5.01}), &mut out);
+        assert_eq!((net.budget.available_permits(), net.stats.body_budget_waits), (all - 100, 1), "held while the record waits for the consumer");
+        let copy = out[0].clone();
+        drop(out);
+        assert_eq!(net.budget.available_permits(), all, "given back when the consumer is done with the record");
+        drop(copy); // a copy never held any
+
+        // A body nobody claims gives its room back when it is discarded.
+        let room = net.budget.clone().try_acquire_many_owned(100).unwrap();
+        net.bodies.insert("gone".into(), (BodyState::Captured, Some("x".into()), Instant::now() - ORPHAN_BODY_TTL - Duration::from_secs(1), Some(room)));
+        net.sweep(&mut Vec::new());
+        assert_eq!(net.budget.available_permits(), all);
+    }
+
     #[test]
     fn body_in_the_usual_order_is_attached() {
         let (mut net, mut out) = (network(), Vec::new());
         net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
-        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("x".into()) }, &mut out);
+        net.on_body(BodyResult { network_id: "r1".into(), state: BodyState::Captured, text: Some("x".into()), hold: None, waited: false }, &mut out);
         net.on_event("Network.loadingFinished", &json!({"requestId": "r1", "timestamp": 5.01}), &mut out);
         assert_eq!(exchange(&out).res_body.as_deref(), Some("x"));
     }
@@ -445,7 +533,7 @@ mod tests {
     #[test]
     fn passed_through_response_seen_before_its_request_is_not_closed_by_the_silence_rule() {
         let (mut net, mut out) = (network(), Vec::new());
-        net.bodies.insert("r1".into(), (BodyState::SkippedStreaming, None, Instant::now()));
+        net.bodies.insert("r1".into(), (BodyState::SkippedStreaming, None, Instant::now(), None));
         net.on_event("Network.requestWillBeSent", &will_be_sent("r1"), &mut out);
         net.on_event("Network.responseReceived", &json!({"requestId": "r1", "response": {"status": 200, "headers": {}, "mimeType": "text/event-stream"}}), &mut out);
         net.open.get_mut("r1").unwrap().last = Instant::now() - Duration::from_secs(5);
@@ -458,8 +546,8 @@ mod tests {
     #[test]
     fn body_whose_exchange_never_appears_is_discarded_after_a_while() {
         let (mut net, mut out) = (network(), Vec::new());
-        net.bodies.insert("gone".into(), (BodyState::Captured, Some("x".into()), Instant::now() - ORPHAN_BODY_TTL - Duration::from_secs(1)));
-        net.bodies.insert("fresh".into(), (BodyState::Captured, Some("y".into()), Instant::now()));
+        net.bodies.insert("gone".into(), (BodyState::Captured, Some("x".into()), Instant::now() - ORPHAN_BODY_TTL - Duration::from_secs(1), None));
+        net.bodies.insert("fresh".into(), (BodyState::Captured, Some("y".into()), Instant::now(), None));
         net.sweep(&mut out);
         assert_eq!(net.bodies.keys().collect::<Vec<_>>(), vec!["fresh"]);
     }

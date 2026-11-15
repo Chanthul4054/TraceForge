@@ -15,7 +15,7 @@ use traceforge::session::{load_session, SessionError, FINAL, PARTIAL};
 static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 fn opts(server: &Server, data_dir: &Path) -> RecordOptions {
-    RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", data_dir: data_dir.to_path_buf() }
+    RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", data_dir: data_dir.to_path_buf(), limits: Default::default(), write_delay: Duration::ZERO }
 }
 async fn page(live: &Live) -> Page {
     let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
@@ -240,6 +240,43 @@ async fn killed_recorder_leaves_a_quarantined_session_and_the_next_start_cleans_
     assert!(recs.iter().any(|r| matches!(r.event, Event::Exchange(_))), "the recorded traffic survives");
     assert_eq!(scan(&data, &seeds()), Vec::<String>::new());
     assert!(!traceforge(&["recover", &dir]).output().unwrap().status.success(), "nothing left to recover");
+}
+
+/// Day 2 increment 4, through the production writer: every record takes 4 ms to "reach the disk" and the
+/// queues are small. The page is slowed down; no record and no body is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_disk_writes_slow_the_page_and_lose_nothing() {
+    let _g = GATE.acquire().await.unwrap();
+    let server = Server::start(4477);
+    let data = temp_root("rec-slow-disk");
+    let mut o = opts(&server, &data);
+    o.limits = tf_capture::capture::Limits { event_queue: 32, out_queue: 4, ..Default::default() };
+    o.write_delay = Duration::from_millis(4);
+    let took: Arc<Mutex<Vec<f64>>> = Arc::default();
+    let t = took.clone();
+    let before = tf_capture::testkit::memory_mb().1;
+    let o = record(o, |live| async move {
+        let p = page(&live).await;
+        p.eval("window.go = n => { window.__done = false; const t0 = performance.now(); return Promise.all(Array.from({length: n}, (_, i) => fetch(`/api/blob?i=${i}&size=20000`).then(r => r.text()))).then(() => { window.__took = performance.now() - t0; window.__done = true; }); }; 1").await;
+        for _ in 0..8 {
+            p.eval("window.go(40); 1").await;
+            p.wait_for("window.__done === true").await;
+            t.lock().unwrap().push(p.eval("window.__took").await.as_f64().unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    let sent = serde_json::from_str::<serde_json::Value>(&server.get("/__hits").unwrap()).unwrap()["blobHits"].as_u64().unwrap();
+    let recs = load_session(&o.session_dir).unwrap();
+    let with_body = recs.iter().filter(|r| matches!(&r.event, Event::Exchange(e) if e.url.contains("/api/blob") && e.body == BodyState::Captured && e.res_body.as_ref().is_some_and(|b| b.len() > 20000))).count() as u64;
+    let took = took.lock().unwrap().clone();
+    println!("slow disk (4 ms per record): server sent {sent}, session has {with_body} with body, {} records; the writer made the capture wait {} times, {} ms in total; a 40-request burst took {:.0} to {:.0} ms in the page; recorder peak memory grew {:.1} MB",
+        recs.len(), o.stats.backpressure_waits, o.stats.backpressure_ms, took.iter().cloned().fold(f64::MAX, f64::min), took.iter().cloned().fold(0.0, f64::max), tf_capture::testkit::memory_mb().1 - before);
+    assert_eq!((sent, with_body), (320, 320));
+    assert!(o.stats.backpressure_waits > 0, "the queues never filled: this test did not exercise backpressure");
+    assert_eq!((o.reason, o.stats.bodies_overloaded, o.stats.copy_timeouts), (EndReason::Stopped, 0, 0));
+    assert!(matches!(recs.last().unwrap().event, Event::SessionEnded { reason: EndReason::Stopped }));
+    assert!(recs.iter().any(|r| matches!(r.event, Event::Warning { code: WarningCode::RecorderOverloaded, .. })), "falling behind is reported in the session");
 }
 
 #[test]

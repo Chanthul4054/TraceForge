@@ -3,7 +3,7 @@ use crate::session::{quarantined, SessionWriter};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use tf_capture::capture::{self, Options, StartError};
+use tf_capture::capture::{self, Limits, Options, StartError};
 use tf_capture::cdp::Cdp;
 use tf_capture::network::{Captured, Stats};
 use tf_capture::profile::cleanup_stale;
@@ -16,6 +16,10 @@ pub struct RecordOptions {
     pub url: String,
     /// Holds `sessions/` and `profiles/`.
     pub data_dir: PathBuf,
+    pub limits: Limits,
+    /// Fault injection for tests: wait this long before each record is written, as a slow disk would.
+    /// Zero in production.
+    pub write_delay: std::time::Duration,
 }
 
 /// What the caller gets while the recording runs.
@@ -80,11 +84,11 @@ where
 
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let session_dir = sessions.join(format!("{stamp}-{}", std::process::id()));
-    let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles }).await.map_err(RecordError::Start)?;
+    let mut handle = capture::start(Options { chrome: opts.chrome, headless: opts.headless, url: opts.url, profiles_root: profiles, limits: opts.limits }).await.map_err(RecordError::Start)?;
     let mut writer = SessionWriter::create(&session_dir)?;
     let mut redactor = Redactor::new();
 
-    let (_, closed) = tokio::sync::mpsc::unbounded_channel::<Captured>();
+    let (_, closed) = tokio::sync::mpsc::channel::<Captured>(1);
     let mut events = std::mem::replace(&mut handle.events, closed);
     let drive = drive(Live { cdp: handle.cdp.clone(), page: handle.page.clone(), browser_pid: handle.browser_pid, session_dir: session_dir.clone() });
     tokio::pin!(drive);
@@ -93,7 +97,9 @@ where
     loop {
         tokio::select! {
             c = events.recv() => {
-                let Some(Captured { wall_ms, mut event }) = c else { break };
+                // `c` keeps its room in the body budget until this arm ends, that is until the record is on disk.
+                let Some(c) = c else { break };
+                let (wall_ms, mut event) = (c.wall_ms, c.event.clone());
                 if let Event::SessionEnded { reason: r } = &event {
                     reason = *r;
                 }
@@ -106,6 +112,9 @@ where
                 }
                 // Redacted before the first byte reaches disk; `append` accepts nothing else.
                 let sealed = redactor.seal(&Record { seq, wall_ms, event });
+                if !opts.write_delay.is_zero() {
+                    std::thread::sleep(opts.write_delay);
+                }
                 if let Err(e) = writer.append(&sealed) {
                     // Disk full or gone: stop the browser, keep what is written (it stays quarantined).
                     failed.get_or_insert(e);

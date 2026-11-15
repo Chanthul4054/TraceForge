@@ -48,6 +48,9 @@ pub enum WarningCode {
     /// A generated step for it would be a guess, so there must be none without a human choosing a locator.
     LocatorUnverified,
     UnsupportedFeature,
+    /// The recorder could not keep up (slow disk, too much traffic). It made the browser wait rather than drop
+    /// anything; bodies it could not hold are marked unavailable one by one. `detail` has the figures.
+    RecorderOverloaded,
     /// The session was rebuilt from an interrupted recording. Its final redaction pass ran without the
     /// recorder's memory of the secrets it had seen, so it gives a weaker guarantee and must not be exported
     /// without review.
