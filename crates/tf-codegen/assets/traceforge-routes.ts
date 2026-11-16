@@ -153,6 +153,7 @@ export async function install(page: Page, fixtures: Fixture[], origin: string) {
     }
     // Never a guess: if two different recorded calls both fit, neither is served.
     if (keys.length > 1) {
+      unmatched.push({ method, path: r.path, why: `it fits recorded calls ${hits.map(k => k.f.id).join(', ')} and they cannot be told apart` });
       problem('ambiguous', `${method} ${shown} fits recorded calls ${hits.map(k => k.f.id).join(', ')}, which are different calls; they can only be told apart by values the recording redacted`, { method, url: shown, fixtures: hits.map(k => k.f.id) });
       return route.abort('failed');
     }

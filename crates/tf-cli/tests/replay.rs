@@ -1,0 +1,565 @@
+//! Day 4: generated Playwright projects are executed by `traceforge verify`, with the backend gone.
+//!
+//! Every test records with the real recorder against the test app, generates through the binary, stops the
+//! backend, and replays in a real browser against a server that has the application's files and NO API.
+//! Two independent counters say whether anything reached a backend: the file server counts every `/api/` call it
+//! receives, and a listener on the port the backend had counts every connection.
+use serde_json::{json, Value};
+use std::future::Future;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tf_capture::browser::chrome_path;
+use tf_capture::testkit::{pid_alive, seeds, temp_root, Page, Server};
+use tf_model::*;
+use tf_redact::{b64, pct, Redactor};
+use traceforge::record::{record, RecordOptions};
+use traceforge::session::{FileStore, SessionStore};
+
+fn modules() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/replay/node_modules")
+}
+fn traceforge(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_traceforge")).args(args).envs(env.iter().copied()).output().unwrap();
+    (o.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+fn json_file(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+/// `traceforge verify` through the binary: (exit code, what it printed, the replay report it wrote).
+fn verify(project: &Path, base: &str, extra: &[&str], env: &[(&str, &str)]) -> (i32, String, Value) {
+    let (p, m) = (project.to_string_lossy().into_owned(), modules().to_string_lossy().into_owned());
+    let mut args = vec!["verify", &p, "--base", base, "--playwright", &m];
+    args.extend(extra);
+    let (code, text) = traceforge(&args, env);
+    (code, text, json_file(&project.join("traceforge-replay.json")))
+}
+fn generate(session_dir: &Path, extra: &[&str]) -> (i32, String, PathBuf) {
+    let dir = session_dir.to_string_lossy().into_owned();
+    let mut args = vec!["generate", dir.as_str()];
+    args.extend(extra);
+    let (code, text) = traceforge(&args, &[]);
+    (code, text, session_dir.join("playwright"))
+}
+fn copy_project(from: &Path, name: &str) -> PathBuf {
+    let to = from.parent().unwrap().join(name);
+    let _ = std::fs::remove_dir_all(&to);
+    std::fs::create_dir_all(&to).unwrap();
+    for f in tf_codegen::FILES {
+        std::fs::copy(from.join(f), to.join(f)).unwrap();
+    }
+    to
+}
+/// A copy of the project whose fixtures were changed by hand: what replay does when recording and page disagree.
+fn tampered(from: &Path, name: &str, change: impl FnOnce(&mut Vec<Value>)) -> PathBuf {
+    let to = copy_project(from, name);
+    let mut fixtures: Vec<Value> = serde_json::from_value(json_file(&to.join("flow.fixtures.json"))).unwrap();
+    change(&mut fixtures);
+    std::fs::write(to.join("flow.fixtures.json"), serde_json::to_string_pretty(&fixtures).unwrap()).unwrap();
+    to
+}
+fn strings(v: &Value) -> String {
+    v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// Stands where the backend stood during the recording and counts whoever connects.
+struct Trap(Arc<AtomicU64>);
+impl Trap {
+    fn listen(port: u16) -> Trap {
+        let hits = Arc::new(AtomicU64::new(0));
+        let mut bound = 0;
+        for host in ["127.0.0.1", "[::1]"] {
+            if let Ok(l) = TcpListener::bind(format!("{host}:{port}")) {
+                bound += 1;
+                let hits = hits.clone();
+                std::thread::spawn(move || for _ in l.incoming() { hits.fetch_add(1, Ordering::SeqCst); });
+            }
+        }
+        assert!(bound > 0, "could not listen on the backend's old port {port}");
+        Trap(hits)
+    }
+    fn hits(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+async fn record_flow<F, Fut>(name: &str, server: &Server, drive: F) -> PathBuf
+where
+    F: FnOnce(Page) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: server.url() + "/", data_dir: temp_root(name), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
+        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+        p.wait_for("document.readyState==='complete' && !!document.querySelector('[data-testid=out]')").await;
+        p.settle().await;
+        drive(p).await;
+    })
+    .await
+    .unwrap();
+    o.session_dir
+}
+const OUT: &str = "document.querySelector('[data-testid=out]').textContent";
+
+fn no_seeded_secret(what: &str, bytes: &[u8]) {
+    for (label, v) in seeds() {
+        for needle in [v.clone(), pct(&v), b64(&v)] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()), "seeded secret {label} is in {what}");
+        }
+    }
+}
+fn scan_dir(dir: &Path) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            no_seeded_secret(&p.display().to_string(), &std::fs::read(&p).unwrap());
+        }
+    }
+}
+
+/// The headline: sign in, load, add an item, load again, recorded for real; then replayed with the backend gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_flow_replays_offline_and_is_verified() {
+    let password = seeds().into_iter().find(|(k, _)| k == "password").unwrap().1;
+    let backend = Server::start(4530);
+    let pw = password.clone();
+    let session = record_flow("replay-ref", &backend, |p| async move {
+        p.type_into("#username", "demo").await;
+        p.type_into("#password", &pw).await;
+        p.click_like_a_user("[data-testid=signin]").await;
+        p.wait_for(&format!("{OUT}.startsWith('Signed in')")).await;
+        p.click_like_a_user("[data-testid=load]").await;
+        p.wait_for(&format!("{OUT}.startsWith('2 items:')")).await;
+        p.type_into("#item", "Gamma").await;
+        p.click_like_a_user("[data-testid=add]").await;
+        p.wait_for(&format!("{OUT}.startsWith('Added Gamma')")).await;
+        p.click_like_a_user("[data-testid=load]").await;
+        p.wait_for(&format!("{OUT}.startsWith('3 items:')")).await;
+        // A person does not leave within a second: the page's once-a-second poll is seen often enough to be told apart.
+        tokio::time::sleep(Duration::from_millis(3600)).await;
+    })
+    .await;
+    let recorded_hits = backend.api_hits();
+    drop(backend); // the original backend is gone from here on
+    let trap = Trap::listen(4530);
+    assert!(Server::start_static(4530 + 100).get("/api/items").is_some_and(|b| b.contains("api disabled")), "the file server has no API");
+
+    let started = Instant::now();
+    let (code, text, project) = generate(&session, &[]);
+    let generation_ms = started.elapsed().as_millis();
+    println!("--- generate ({generation_ms} ms) ---\n{text}");
+    assert!(code == 0 && text.starts_with("COMPLETE") && text.contains("replay: not_run"), "{text}");
+    assert!(!project.join("traceforge-replay.json").exists(), "generation writes no replay result");
+    let fixtures = json_file(&project.join("flow.fixtures.json"));
+    let fixtures = fixtures.as_array().unwrap();
+    let lists: Vec<&Value> = fixtures.iter().filter(|f| f["method"] == "GET" && f["url"].as_str().unwrap().starts_with("/api/items?")).collect();
+    assert_eq!(lists.len(), 3, "load, the list after adding, load again");
+    for f in &lists {
+        let v = &f["volatile"][0];
+        assert!(f["volatile"].as_array().unwrap().len() == 1 && v["place"] == "query" && v["name"] == "_" && f["url"].as_str().unwrap().contains(&format!("&_={}", v["recorded"].as_str().unwrap())), "the cache-buster is classified, with its evidence, and the recorded URL is kept: {f}");
+    }
+    let add = fixtures.iter().find(|f| f["method"] == "POST" && f["url"] == "/api/items?cause=add").unwrap();
+    assert_eq!(add["volatile"][0]["name"], "/ts", "{add}");
+    let polls = fixtures.iter().filter(|f| f["url"] == "/api/ping").count();
+    assert!(polls >= 3 && fixtures.iter().filter(|f| f["url"] == "/api/ping").all(|f| f["required"] == false && f["attribution"]["outcome"] == "background"), "{polls} polls");
+    println!("--- flow.spec.ts ---\n{}", std::fs::read_to_string(project.join("flow.spec.ts")).unwrap());
+
+    // Replay. The file server on another port has the application's files and answers every /api/ call with 503.
+    let files = Server::start_static(4531);
+    let base = files.url();
+    let (code, text, report) = verify(&project, &base, &[], &[]);
+    println!("--- verify ---\n{text}\n--- traceforge-replay.json ---\n{}", serde_json::to_string_pretty(&report).unwrap());
+    assert!(code == 0 && text.starts_with("PASSED"), "{text}");
+    assert_eq!((&report["status"], &report["replay_verified"], &report["trust"], &report["playwright_version"]), (&json!("passed"), &json!(true), &json!("finalized"), &json!("1.65.1")));
+    let count = |k: &str| report[k].as_array().unwrap().len();
+    assert_eq!((count("executed_actions"), count("verified_actions"), count("failed_actions"), count("missing_actions")), (7, 7, 0, 0), "fill, fill, click, click, fill, click, click");
+    let required = fixtures.iter().filter(|f| f["required"] == true).count();
+    assert_eq!((count("expected_requests"), count("missing_fixtures"), count("unexpected_requests"), count("locator_failures"), count("timeouts")), (required, 0, 0, 0, 0));
+    assert_eq!(required, 6, "login, list, create, read, list, list");
+    for f in fixtures.iter().filter(|f| f["required"] == true) {
+        let m = report["matched_requests"].as_array().unwrap().iter().find(|m| m["fixture"] == f["id"]).unwrap_or_else(|| panic!("recorded call {} was not answered", f["id"]));
+        assert_eq!(m["times"], 1, "each recorded call answered exactly once: {m}");
+    }
+    assert_eq!(report["documents"], json!({"expected": ["/"], "loaded": ["/"], "compared": true}));
+    assert!(report["checks"]["application_assertions"].as_str().unwrap().starts_with("none"));
+
+    // Independent of anything the replay says about itself.
+    assert!(recorded_hits >= 9, "the backend did serve the recording ({recorded_hits} calls)");
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "nothing reached where the backend was, and the file server received no API call");
+    assert!(report["external_requests"]["application_files_fetched_from_the_base_url"].as_array().unwrap().iter().any(|u| u == "GET /app.js"), "the application's own files did come from the file server");
+
+    // What the page showed can only have come from the fixtures: the file server answers 503 to every API call.
+    // The second and third list calls differ only by their cache-buster and must get their own answers in order.
+    let probe = copy_project(&project, "probe");
+    let mut spec = String::new();
+    for line in std::fs::read_to_string(probe.join("flow.spec.ts")).unwrap().lines() {
+        if line == "  await tf.finish();" {
+            spec += "  console.log('TFCOOKIE ' + await page.evaluate(() => document.cookie));\n";
+        }
+        spec += line;
+        spec.push('\n');
+        for (step, shown) in [("3 click", "/^Signed in as demo/"), ("4 click", "'2 items: Alpha, Beta'"), ("6 click", "/^Added Gamma #\\d+ at \\S+; now 3 items$/"), ("7 click", "'3 items: Alpha, Beta, Gamma'")] {
+            if line.starts_with(&format!("  await test.step(\"{step} ")) {
+                spec += &format!("  await expect(page.locator('[data-testid=out]')).toHaveText({shown});\n");
+            }
+        }
+    }
+    assert_eq!(spec.matches("toHaveText").count(), 4);
+    std::fs::write(probe.join("flow.spec.ts"), spec).unwrap();
+    let out = Command::new("node").arg(modules().join("@playwright/test/cli.js")).args(["test", "--reporter=line"]).current_dir(&probe).env("TF_BASE", &base).env("NODE_PATH", modules()).output().unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success() && shown.contains("1 passed"), "the page did not show what the recorded answers hold:\n{shown}{}", String::from_utf8_lossy(&out.stderr));
+    // The recorder redacts every cookie value, so the page now holds the placeholder: no backend ever sends that.
+    assert!(shown.contains("TFCOOKIE theme={{secret:"), "the recorded set-cookie (two values, one HttpOnly) was applied, from the fixture: {shown}");
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0));
+
+    // Nothing that was written or printed holds a seeded secret.
+    scan_dir(&project);
+    no_seeded_secret("what verify printed", text.as_bytes());
+
+    // Stability and cost: five more replays of the unchanged project.
+    let mut times = vec![];
+    for i in 0..5 {
+        let (code, _, r) = verify(&project, &base, &[], &[]);
+        assert!(code == 0 && r["status"] == "passed", "run {i}: {}", strings(&r["failures"]));
+        times.push((r["timing_ms"]["startup"].as_u64().unwrap(), r["timing_ms"]["execution"].as_u64().unwrap(), r["timing_ms"]["total"].as_u64().unwrap()));
+    }
+    println!("generation {generation_ms} ms; replay (startup, execution, total) ms over 5 runs: {times:?}");
+
+    // With the secret supplied for the password step the replay still passes, and the value is in no output.
+    let (code, text, _) = verify(&project, &base, &[], &[("TF_SECRET_STEP_2", &password)]);
+    assert!(code == 0 && !text.contains(&password), "{text}");
+    scan_dir(&project);
+
+    // ── The same project with fixtures that disagree with the page. Each must fail, loudly and for its own reason. ──
+    let quick = [("TF_STEP_TIMEOUT_MS", "1500")];
+    let failed = |name: &str, change: &dyn Fn(&mut Vec<Value>), expect: &[&str]| {
+        let dir = tampered(&project, name, |f| change(f));
+        let (code, text, r) = verify(&dir, &base, &[], &quick);
+        let all = format!("{}\n{}", strings(&r["failures"]), r["unexpected_requests"]);
+        println!("--- {name}: {} ---\n{}", r["status"], strings(&r["failures"]));
+        assert!(code == 1 && text.starts_with("FAILED") && r["status"] == "failed" && r["replay_verified"] == false, "{name}: {text}");
+        for e in expect {
+            assert!(all.contains(e), "{name}: expected {e:?} in:\n{all}");
+        }
+        r
+    };
+    // 5. Without the classification (Day 3's matcher): the cache-buster differs, and the wait says so in bounded time.
+    let r = failed("no-volatile", &|f| f.iter_mut().for_each(|x| x["volatile"] = json!([])), &["query parameter _: recorded 17", "the page made the call but it did not match"]);
+    assert_eq!(r["timeouts"][0]["the_page_made_the_call"], true);
+    assert!(r["timing_ms"]["total"].as_u64().unwrap() < 20_000, "bounded: {}", r["timing_ms"]);
+    // 6. A meaningful parameter is never treated like the cache-buster beside it.
+    failed("meaningful-param", &|f| for x in f.iter_mut() { let u = x["url"].as_str().unwrap().replace("cause=load&_=", "cause=sync&_="); x["url"] = json!(u); }, &["query parameter cause: recorded sync, got load"]);
+    // 8. A call the recording has no answer for.
+    let r = failed("missing-response", &|f| f.retain(|x| x["url"] != "/api/login?cause=signin"), &["no recorded answer for POST /api/login?cause=…", "nothing was recorded for this method and path"]);
+    assert_eq!(r["unexpected_requests"][0]["kind"], "unmatched");
+    // 10. Two different recorded calls that only redacted values tell apart: neither is served.
+    let r = failed("ambiguous", &|f| {
+        let mut twin = f.iter().find(|x| x["url"] == "/api/login?cause=signin").unwrap().clone();
+        twin["id"] = json!(f.len() + 1);
+        twin["url"] = json!("/api/login?cause={{secret:92}}");
+        f.iter_mut().find(|x| x["url"] == "/api/login?cause=signin").unwrap()["url"] = json!("/api/login?cause={{secret:91}}");
+        f.push(twin);
+    }, &["which are different calls"]);
+    assert_eq!(r["unexpected_requests"][0]["kind"], "ambiguous");
+    assert!(!r["served_fixtures"].as_array().unwrap().iter().any(|id| id == 1 || id == 11), "no arbitrary choice was made: {}", r["served_fixtures"]);
+    assert!(strings(&r["failures"]).contains("the page made the call but it did not match (it fits recorded calls 1, 11 and they cannot be told apart)"));
+    // 11. The page sends another body than was recorded.
+    failed("body-mismatch", &|f| for x in f.iter_mut().filter(|x| x["method"] == "POST" && x["url"] == "/api/items?cause=add") { let b = x["requestBody"].as_str().unwrap().replace("Gamma", "Delta"); x["requestBody"] = json!(b); }, &["body /name: differs from the recording"]);
+    // 7. A call made more often than recorded is not given an old answer again.
+    failed("one-list-fewer", &|f| { let last = f.iter().rposition(|x| x["url"].as_str().unwrap().starts_with("/api/items?cause=load&_=")).unwrap(); f.remove(last); }, &["was made 2 times; the recording has it 1 time(s)"]);
+    // A supplied secret does not come back out of a failing replay either (Playwright's own artefacts are not kept).
+    let dir = tampered(&project, "secret-in-failure", |f| f.retain(|x| x["url"] != "/api/login?cause=signin"));
+    let (_, text, _) = verify(&dir, &base, &[], &[("TF_STEP_TIMEOUT_MS", "1500"), ("TF_SECRET_STEP_2", &password)]);
+    assert!(text.starts_with("FAILED") && !text.contains(&password), "{text}");
+    scan_dir(&dir);
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "not one of the failing replays fell through to a server");
+
+    // A new generation removes the replay result: it described files that no longer exist.
+    assert!(project.join("traceforge-replay.json").exists());
+    generate(&session, &[]);
+    assert!(!project.join("traceforge-replay.json").exists());
+}
+
+const PANEL: &str = r#"<!doctype html><meta charset="utf-8"><title>Panel</title>
+<style>.dup { display: none }</style>
+<h1>Panel</h1>
+<p><button id="save">Save</button> <button class="dup">Save</button></p>
+<p><a id="next" href="/second.html">Second page</a></p>
+<pre data-testid="out">ready</pre>
+<script>
+const save = document.getElementById('save');
+if (save) save.onclick = async () => { const r = await fetch('/api/reflect?cause=save', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ item: 'one', n: 1 }) }); document.querySelector('[data-testid=out]').textContent = await r.text(); };
+</script>
+<!--EXTRA-->
+"#;
+const SECOND: &str = r#"<!doctype html><meta charset="utf-8"><title>Second</title>
+<h1>Second</h1>
+<p><button id="finish">Finish</button></p>
+<pre data-testid="out">second ready</pre>
+<script>
+document.getElementById('finish').onclick = async () => { const r = await fetch('/api/echo?cause=finish'); document.querySelector('[data-testid=out]').textContent = await r.text(); };
+</script>
+"#;
+fn frontend(name: &str, index: &str) -> PathBuf {
+    let dir = temp_root(name);
+    std::fs::write(dir.join("index.html"), index).unwrap();
+    std::fs::write(dir.join("second.html"), SECOND).unwrap();
+    dir
+}
+
+/// One recording of a small page, replayed against frontends that changed since: what replay catches, and how.
+#[tokio::test(flavor = "multi_thread")]
+async fn page_changes_since_the_recording_are_caught_not_guessed_around() {
+    let backend = Server::start_in(4540, false, &frontend("replay-panel-v1", PANEL));
+    let session = record_flow("replay-panel", &backend, |p| async move {
+        p.click_like_a_user("#save").await;
+        p.wait_for(&format!("{OUT}.includes('youSent')")).await;
+        p.eval("window.__old = 1").await;
+        p.click_like_a_user("#next").await;
+        p.wait_for("!window.__old && document.readyState==='complete'").await;
+        p.settle().await;
+        p.click_like_a_user("#finish").await;
+        p.wait_for(&format!("{OUT}.includes('note')")).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    })
+    .await;
+    drop(backend);
+    let trap = Trap::listen(4540);
+    let (code, text, project) = generate(&session, &[]);
+    assert!(code == 0, "{text}");
+    let gen = json_file(&project.join("traceforge-report.json"));
+    println!("locators: {:?}", gen["generated_actions"].as_array().unwrap().iter().map(|a| a["locator"].as_str().unwrap()).collect::<Vec<_>>());
+    assert_eq!(gen["generated_actions"][0]["locator"], "getByRole('button', { name: 'Save' })", "the hidden duplicate did not count when recorded");
+    assert_eq!(gen["expected_documents"], json!(["/", "/second.html"]));
+
+    // (name, the page as it is now, expected status, the kind of the first failed step, a phrase of the reason)
+    let swap = |from: &str, to: &str| PANEL.replace(from, to);
+    let extra = |html: &str| PANEL.replace("<!--EXTRA-->", html);
+    let button = r#"<button id="save">Save</button>"#;
+    let cases: Vec<(&str, String, &str, &str, &str)> = vec![
+        // 12. Unchanged: two documents, a click that navigates, three steps, two recorded answers.
+        ("unchanged", PANEL.to_string(), "passed", "", ""),
+        // 13. A second element now answers to the locator.
+        ("duplicate-in-dom", extra("<p><button>Save</button></p>"), "failed", "locator_ambiguous", "now matches 2 elements"),
+        // 13b. The locator finds exactly one element, and it is another one.
+        ("different-element", swap(button, r#"<span></span><button id="save-all">Save</button>"#).replace("getElementById('save')", "getElementById('save-all')"), "failed", "locator_mismatch", "attribute id: recorded \"save\", found \"save-all\""),
+        // 14. Day 2's gap, at replay: a declaration inside an existing rule is edited and reveals the hidden duplicate.
+        ("css-rule-reveals-duplicate", extra("<script>document.styleSheets[0].cssRules[0].style.display = 'inline-block';</script>"), "failed", "locator_ambiguous", "now matches 2 elements"),
+        // 15. Day 2's other gap: a shadow root attached later holds a second match.
+        ("late-shadow-root", extra("<div id=\"host\"></div><script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<button>Save</button>';</script>"), "failed", "locator_ambiguous", "now matches 2 elements"),
+        // 15b. Attached after the target was proven, while the pointer moves onto it: the proven element is the one clicked.
+        ("shadow-root-during-the-action", extra("<div id=\"host\"></div><script>save.addEventListener('pointerover', () => { if (!document.getElementById('host').shadowRoot) document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<button>Save</button>'; });</script>"), "passed", "", ""),
+        // 16. The element is gone.
+        ("removed", swap(button, ""), "failed", "locator_missing", "no element matches the locator"),
+        // Its text changed: the locator still finds it, the evidence no longer agrees.
+        ("text-changed", swap(button, r#"<button id="save">Save draft</button>"#), "failed", "locator_mismatch", "text: recorded \"Save\", found \"Save draft\""),
+        // The page leaves before the first action.
+        ("navigates-first", extra("<script>location.replace('/second.html');</script>"), "failed", "locator_missing", "no element matches the locator"),
+        // 17. The page never stops changing, but not the target: replay is unaffected.
+        ("changing-around-the-target", extra("<div id=\"noise\"></div><script>setInterval(() => { const n = document.getElementById('noise'); n.append(document.createElement('i')); if (n.children.length > 20) n.replaceChildren(); n.dataset.t = Date.now(); }, 5);</script>"), "passed", "", ""),
+        // 9. The page makes a call that was never recorded.
+        ("unrecorded-call", extra("<script>fetch('/api/unrecorded?x=1');</script>"), "failed", "", "no recorded answer for GET /api/unrecorded?x=…"),
+    ];
+    for (i, (name, html, status, kind, phrase)) in cases.iter().enumerate() {
+        let files = Server::start_in(4541 + i as u16, true, &frontend(&format!("replay-panel-{name}"), html));
+        let (code, text, r) = verify(&project, &files.url(), &[], &[("TF_STEP_TIMEOUT_MS", "2000")]);
+        let failures = strings(&r["failures"]);
+        println!("{name:<32} {:<10} {} {}", r["status"].as_str().unwrap(), r["failed_actions"][0]["kind"].as_str().unwrap_or("-"), failures.lines().next().unwrap_or(""));
+        assert_eq!(r["status"], *status, "{name}: {text}");
+        assert_eq!((code == 0, r["replay_verified"] == true), (*status == "passed", *status == "passed"), "{name}");
+        assert_eq!(r["failed_actions"][0]["kind"].as_str().unwrap_or(""), *kind, "{name}: {failures}");
+        assert!(failures.contains(phrase), "{name}: expected {phrase:?} in:\n{failures}");
+        if !kind.is_empty() {
+            assert_eq!(r["locator_failures"].as_array().unwrap().len(), 1, "{name}");
+            assert!(r["verified_actions"].as_array().unwrap().len() < 3, "{name}: no step after the failed one is claimed");
+        }
+        if *name == "unchanged" {
+            assert_eq!(r["documents"], json!({"expected": ["/", "/second.html"], "loaded": ["/", "/second.html"], "compared": true}));
+            assert_eq!((r["verified_actions"].as_array().unwrap().len(), r["served_fixtures"].clone()), (3, json!([1, 2])));
+            scan_dir(&project); // the echo answer holds three seeded secrets
+        }
+        if *name == "navigates-first" {
+            assert_eq!(r["documents"]["loaded"][1], "/second.html", "the unexpected navigation is on record: {}", r["documents"]);
+        }
+        assert_eq!(files.api_hits(), 0, "{name}: an API call reached the file server");
+    }
+
+    // 17b. The target itself is replaced every few milliseconds. Whatever happens must be stated: either the proven
+    // element was acted on, or the step failed for a named reason. It is never passed off as something else.
+    let churn = extra("<script>setInterval(() => { const old = document.getElementById('save'), fresh = old.cloneNode(true); fresh.onclick = old.onclick; old.replaceWith(fresh); }, 15);</script>");
+    let files = Server::start_in(4559, true, &frontend("replay-panel-churn", &churn));
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..4 {
+        let (_, _, r) = verify(&project, &files.url(), &[], &[("TF_STEP_TIMEOUT_MS", "2000")]);
+        let kind = r["failed_actions"][0]["kind"].as_str().unwrap_or("").to_string();
+        assert!(r["status"] == "passed" && kind.is_empty() || r["status"] == "failed" && ["action_failed", "locator_failed", "locator_mismatch", "locator_missing"].contains(&kind.as_str()), "{}", serde_json::to_string_pretty(&r).unwrap());
+        *seen.entry(format!("{} {kind} {}", r["status"].as_str().unwrap(), r["failed_actions"][0]["error"].as_str().unwrap_or(""))).or_insert(0) += 1;
+    }
+    println!("target replaced every 15 ms, 4 replays: {seen:?}");
+    assert_eq!(trap.hits(), 0);
+}
+
+/// Responses the recording could not hold, and a redirect answered to an API call: reported, never papered over.
+#[tokio::test(flavor = "multi_thread")]
+async fn unrecorded_responses_and_redirects_never_pass() {
+    let backend = Server::start(4560);
+    let session = record_flow("replay-misc", &backend, |p| async move {
+        p.click_like_a_user("[data-testid=misc]").await; // a redirect, a 204, a 3 MB body, a binary body
+        p.wait_for(&format!("{OUT} === 'misc ok'")).await;
+        tokio::time::sleep(Duration::from_millis(3600)).await;
+    })
+    .await;
+    drop(backend);
+    let trap = Trap::listen(4560);
+    let (code, text, project) = generate(&session, &[]);
+    println!("{text}");
+    assert!(code == 3 && text.starts_with("INCOMPLETE") && text.contains("redirects are not replayed"), "{text}");
+    let files = Server::start_static(4561);
+    let (code, text, r) = verify(&project, &files.url(), &[], &[("TF_STEP_TIMEOUT_MS", "2000")]);
+    println!("{text}");
+    assert!(code != 0 && r["status"] != "passed" && r["replay_verified"] == false, "{text}");
+    let gaps = strings(&r["gaps"]);
+    assert!(gaps.contains("a redirect answered this call; redirects are not replayed") && gaps.contains("response larger than the recording limit") && gaps.contains("binary response: not recorded"), "{gaps}");
+    assert!(r["missing_fixtures"].as_array().unwrap().len() >= 3);
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "an unanswerable call is refused, not passed on");
+}
+
+/// The test app's second page embeds a frame from another origin. Everything replays, and the result still is
+/// not `passed`: what happened inside the frame was never recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_with_an_unrecorded_part_replays_as_incomplete() {
+    let backend = Server::start(4563);
+    let session = record_flow("replay-frame", &backend, |p| async move {
+        p.eval("window.__old = 1").await;
+        p.click_like_a_user("#to2").await;
+        p.wait_for("!window.__old && document.readyState==='complete'").await;
+        p.settle().await;
+        p.click_like_a_user("[data-testid=echo]").await;
+        p.wait_for(&format!("{OUT}.startsWith('echo:')")).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    })
+    .await;
+    drop(backend);
+    let (code, _, project) = generate(&session, &[]);
+    assert_eq!(code, 3);
+    let files = Server::start_static(4564);
+    let (code, text, r) = verify(&project, &files.url(), &[], &[]);
+    println!("{text}");
+    assert!(code == 3 && text.starts_with("INCOMPLETE"), "{text}");
+    assert_eq!((&r["status"], &r["replay_verified"], r["failures"].as_array().unwrap().len(), r["verified_actions"].as_array().unwrap().len()), (&json!("incomplete"), &json!(false), 0, 2));
+    assert!(strings(&r["gaps"]).contains("cross_origin_frame"));
+    assert!(r["external_requests"]["requests_to_other_origins_blocked"].as_array().unwrap().iter().any(|u| u.as_str().unwrap().contains("127.0.0.1")), "the other origin was blocked, and that is on record");
+    assert_eq!(files.api_hits(), 0);
+}
+
+/// A recovered session: refused without permission, and with it never more than `incomplete`.
+#[test]
+fn a_recovered_session_is_never_a_trusted_pass() {
+    let files = Server::start_in(4566, true, &frontend("replay-recovered-files", PANEL));
+    let root = temp_root("replay-recovered");
+    let store = FileStore::new(&root);
+    let mut red = Redactor::new();
+    let mut sink = store.create("crashed").unwrap();
+    let l = Locator { kind: LocatorKind::Preferred, selector: "internal:role=button[name=\"Save\"i]".into(), code: "getByRole('button', { name: 'Save' })".into(), matches: 1, hits_target: true };
+    let target = Target { tag: "button".into(), attrs: [("id".to_string(), "save".to_string())].into(), text: "Save".into(), path: vec![1, 1, 0] };
+    for (i, event) in [
+        Event::SessionStarted { schema_version: SCHEMA_VERSION, browser: "chrome".into(), target_url: files.url() + "/", locator_engine: "playwright 1.65.1".into() },
+        Event::Navigation { url: files.url() + "/" },
+        Event::Action(Action { id: 1, target: Some(target), locators: vec![l], resolution: Resolution::Verified { when: ResolvedWhen::BeforeAction, resolve_ms: 1.0, queued_ms: 0.0 }, url: files.url() + "/", top_frame: true, ..Default::default() }),
+    ].into_iter().enumerate() {
+        sink.append(&red.seal(&Record { seq: i as u64 + 1, wall_ms: 1_794_000_000_000.0 + i as f64, event })).unwrap();
+    }
+    drop(sink); // the recorder died here
+    store.recover("crashed").unwrap();
+    let session = store.path("crashed").unwrap();
+    let (code, text, project) = generate(&session, &["--allow-recovered"]);
+    assert!(code == 3 && text.starts_with("UNTRUSTED"), "{text}");
+
+    let (code, text, r) = verify(&project, &files.url(), &[], &[]);
+    assert!(code == 1 && text.starts_with("BLOCKED") && text.contains("--allow-recovered"), "{text}");
+    assert_eq!((&r["status"], &r["replay_verified"], &r["trust"]), (&json!("blocked"), &json!(false), &json!("recovered")));
+    assert!(r["executed_actions"].as_array().unwrap().is_empty(), "nothing ran");
+
+    // With permission it runs. The click works, the page makes a call the interrupted recording never held, and
+    // even without that the result could not be `passed`.
+    let (code, text, r) = verify(&project, &files.url(), &["--allow-recovered"], &[("TF_STEP_TIMEOUT_MS", "2000")]);
+    println!("{text}");
+    assert!(code != 0 && !text.starts_with("PASSED"), "{text}");
+    assert_eq!((&r["replay_verified"], &r["trust"], r["verified_actions"].as_array().unwrap().len()), (&json!(false), &json!("recovered"), 1));
+    assert!(r["status"] == "failed" || r["status"] == "incomplete");
+    assert!(strings(&r["gaps"]).contains("never a trusted pass"), "{}", r["gaps"]);
+
+    // The same session with nothing else wrong (the page's call removed): still not passed.
+    std::fs::write(root.join("quiet.html"), "").unwrap();
+    let quiet = Server::start_in(4567, true, &frontend("replay-recovered-quiet", &PANEL.replace("if (save) save.onclick", "if (false) save.onclick")));
+    let (code, _, r) = verify(&project, &quiet.url(), &["--allow-recovered"], &[]);
+    assert_eq!((code, &r["status"], &r["replay_verified"], r["failures"].as_array().unwrap().len()), (3, &json!("incomplete"), &json!(false), 0), "{}", serde_json::to_string_pretty(&r).unwrap());
+}
+
+/// Every process below `pid`, from one snapshot of the process table.
+fn descendants(pid: u32) -> Vec<u32> {
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"]).output().unwrap();
+    let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| { let mut p = l.split_whitespace().map(|x| x.parse().ok()); Some((p.next()??, p.next()??)) }).collect();
+    let mut all = vec![pid];
+    let mut i = 0;
+    while i < all.len() {
+        let children: Vec<u32> = pairs.iter().filter(|(child, parent)| *parent == all[i] && !all.contains(child)).map(|p| p.0).collect();
+        all.extend(children);
+        i += 1;
+    }
+    all[1..].to_vec()
+}
+
+/// 20. Nothing waits for ever: a missing answer is reported within the step limit, and a replay that still does
+/// not end is stopped with everything it started.
+#[tokio::test(flavor = "multi_thread")]
+async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
+    let backend = Server::start_in(4570, false, &frontend("replay-stuck-v1", PANEL));
+    let session = record_flow("replay-stuck", &backend, |p| async move {
+        p.click_like_a_user("#save").await;
+        p.wait_for(&format!("{OUT}.includes('youSent')")).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    })
+    .await;
+    drop(backend);
+    let (code, text, project) = generate(&session, &[]);
+    assert!(code == 0, "{text}");
+
+    // The button no longer calls the API: the step's wait ends at its limit and says the call was never made.
+    let silent = Server::start_in(4571, true, &frontend("replay-stuck-silent", &PANEL.replace("if (save) save.onclick", "if (false) save.onclick")));
+    let started = Instant::now();
+    let (code, text, r) = verify(&project, &silent.url(), &[], &[("TF_STEP_TIMEOUT_MS", "1200")]);
+    println!("{text}");
+    assert!(code == 1 && started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
+    assert_eq!((&r["status"], &r["timeouts"][0]["the_page_made_the_call"], &r["failed_actions"][0]["kind"]), (&json!("failed"), &json!(false), &json!("answer_timeout")));
+    assert!(strings(&r["failures"]).contains("was not answered within 1200 ms: the page never made it"), "{}", r["failures"]);
+
+    // A step that would wait ten minutes, and a limit of six seconds on the whole replay.
+    let gone = Server::start_in(4572, true, &frontend("replay-stuck-gone", &PANEL.replace(r#"<button id="save">Save</button>"#, "")));
+    let (p, m) = (project.to_string_lossy().into_owned(), modules().to_string_lossy().into_owned());
+    let started = Instant::now();
+    let child = Command::new(env!("CARGO_BIN_EXE_traceforge")).args(["verify", &p, "--base", &gone.url(), "--playwright", &m, "--timeout", "6"]).env("TF_STEP_TIMEOUT_MS", "600000").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    let tree = descendants(child.id());
+    let out = child.wait_with_output().unwrap();
+    let (took, text) = (started.elapsed(), String::from_utf8_lossy(&out.stdout).into_owned());
+    println!("stopped after {took:?}; {} processes had been started\n{text}", tree.len());
+    assert!(took < Duration::from_secs(20) && out.status.code() == Some(3) && text.starts_with("INCOMPLETE"), "{took:?} {text}");
+    let r = json_file(&project.join("traceforge-replay.json"));
+    assert_eq!((&r["status"], &r["replay_verified"]), (&json!("incomplete"), &json!(false)));
+    assert!(strings(&r["gaps"]).contains("did not finish within 6 s and was stopped") && r["timeouts"].as_array().unwrap().len() >= 2, "{}", serde_json::to_string_pretty(&r).unwrap());
+    assert!(tree.len() >= 3, "node, its worker and the browser were running: {tree:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let alive: Vec<u32> = tree.iter().copied().filter(|p| pid_alive(*p)).collect();
+    assert!(alive.is_empty(), "left running after the replay was stopped: {alive:?}");
+
+    // Nothing serving the application at all: the replay does not start, and says what it needs.
+    let (code, text, r) = verify(&project, "http://localhost:4579", &[], &[]);
+    assert!(code == 1 && text.starts_with("BLOCKED") && text.contains("nothing is serving the application") && r["status"] == "blocked", "{text}");
+    for bad in [vec!["verify"], vec!["verify", &p, "--timeout", "soon"], vec!["verify", &p, "--frobnicate"], vec!["verify", &p, "extra"]] {
+        assert_eq!(traceforge(&bad, &[]).0, 2, "{bad:?}");
+    }
+}
