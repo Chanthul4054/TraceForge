@@ -23,7 +23,6 @@ for (const r of JSON.parse(readFileSync(join(dir, 'requests.json'), 'utf8'))) {
   got.push(result);
 }
 const problems = [...tf.problems], served = [];
-const log = existsSync(process.env.TF_REPLAY_LOG) ? readFileSync(process.env.TF_REPLAY_LOG, 'utf8').trim().split('
-').map(l => JSON.parse(l)) : [];
+const log = existsSync(process.env.TF_REPLAY_LOG) ? readFileSync(process.env.TF_REPLAY_LOG, 'utf8').trim().split(/\n/).map(l => JSON.parse(l)) : [];
 for (const f of fixtures) await tf.served(f.id, 1).then(() => served.push(f.id), () => {}); // probing: not part of what is reported
 console.log(JSON.stringify({ got, problems, served, log }));
