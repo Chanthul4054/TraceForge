@@ -648,3 +648,151 @@ async fn api_traffic_has_no_way_out_of_a_replay() {
     }
     assert_eq!(trap.hits(), 0);
 }
+
+/// A child process that is killed when the test lets go of it.
+struct Proc(std::process::Child);
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn http_get(port: u16, path: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").ok()?;
+    let mut b = String::new();
+    s.read_to_string(&mut b).ok()?;
+    Some(b)
+}
+fn wait_up(port: u16, path: &str) {
+    for _ in 0..150 {
+        if http_get(port, path).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("nothing answered on port {port}");
+}
+
+/// Input at a person's pace: the pointer comes to rest before the press, and a field has focus for a moment
+/// before and after the typing. (The recorder checks a locator while the pointer rests or focus is in a field.)
+async fn person_clicks(p: &Page, selector: &str) {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (x, y) = p.centre_of(selector).await;
+    p.hover_at(x, y).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.settle().await;
+    p.press_at(x, y).await;
+}
+async fn person_types(p: &Page, selector: &str, text: &str) {
+    person_clicks(p, selector).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    p.settle().await;
+    p.call("Input.insertText", json!({"text": text})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    p.settle().await;
+}
+
+/// Day 5, phase 1: an application TraceForge's authors did not write. `cypress-io/cypress-realworld-app` at
+/// commit 0729f68 in `reference/rwa` (git-ignored; see DAY5.md for how it is installed and built): a React
+/// single-page app on port 3000 and its Express API on port 3001, another origin.
+///
+/// Recorded with the real recorder and real input events, generated through the binary, then replayed with the
+/// API process stopped. Two independent counters: a listener on port 3001 counts every connection, and the file
+/// server on port 3000 counts every request that is not a GET for one of its files or pages.
+///
+/// `cargo test -p tf-cli --test replay independent_reference -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs reference/rwa built; run alone"]
+async fn independent_reference_application() {
+    let rwa = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/rwa");
+    assert!(rwa.join("build/index.html").exists(), "reference/rwa is not built");
+    let commit = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(&rwa).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&commit.stdout).trim(), "0729f68", "the pinned commit");
+    // The application's own seed step, then its API exactly as its `start:api` script runs it (without coverage).
+    std::fs::copy(rwa.join("data/database-seed.json"), rwa.join("data/database.json")).unwrap();
+    let log = temp_root("replay-rwa-log").join("api.log");
+    let api = Proc(Command::new("node").args(["node_modules/ts-node/dist/bin.js", "-P", "tsconfig.tsnode.json", "--files", "backend/app.ts"]).current_dir(&rwa).env("NODE_ENV", "development")
+        .stdout(std::fs::File::create(&log).unwrap()).stderr(Stdio::null()).spawn().unwrap());
+    let files = Proc(Command::new("node").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/static.js")).arg(rwa.join("build")).arg("3000").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    wait_up(3001, "/checkAuth");
+    wait_up(3000, "/__hits");
+    let frontend_hits = || -> Value { serde_json::from_str(http_get(3000, "/__hits").unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
+
+    // ── Record: a person signing in, moving between pages, adding a bank account, reading lists, dismissing a notification ──
+    let has = |sel: &str| format!("!!document.querySelector('{sel}')");
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
+        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+        // A desktop-sized window, the size the replay will have: below it the app folds its side menu away.
+        p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
+        p.wait_for(&has("#username")).await;
+        p.settle().await;
+        person_types(&p, "#username", "Heath93").await;
+        person_types(&p, "#password", "s3cret").await;
+        person_clicks(&p, "[data-test=signin-submit]").await;
+        p.wait_for(&format!("location.pathname === '/' && {} && {}", has("[data-test=sidenav-username]"), has("[data-test^=transaction-item]"))).await;
+        // Client-side navigation to the bank accounts page, then its form.
+        person_clicks(&p, "[data-test=sidenav-bankaccounts]").await;
+        p.wait_for(&format!("location.pathname === '/bankaccounts' && {}", has("[data-test=bankaccount-new]"))).await;
+        person_clicks(&p, "[data-test=bankaccount-new]").await;
+        p.wait_for(&has("#bankaccount-bankName-input")).await;
+        person_types(&p, "#bankaccount-bankName-input", "TraceForge Bank").await;
+        person_types(&p, "#bankaccount-routingNumber-input", "987654321").await;
+        person_types(&p, "#bankaccount-accountNumber-input", "123456789").await;
+        person_clicks(&p, "[data-test=bankaccount-submit]").await;
+        // The change is there: the list was loaded again and shows the new account.
+        p.wait_for("location.pathname === '/bankaccounts' && [...document.querySelectorAll('[data-test^=bankaccount-list-item]')].some(e => e.textContent.includes('TraceForge Bank'))").await;
+        // Home, then the personal tab (another list from the API).
+        person_clicks(&p, "[data-test=sidenav-home]").await;
+        p.wait_for(&format!("location.pathname === '/' && {}", has("[data-test^=transaction-item]"))).await;
+        person_clicks(&p, "[data-test=nav-personal-tab]").await;
+        p.wait_for(&format!("location.pathname === '/personal' && {}", has("[data-test^=transaction-item]"))).await;
+        // Notifications: dismiss one; the row goes away.
+        person_clicks(&p, "[data-test=nav-top-notifications-link]").await;
+        p.wait_for(&format!("location.pathname === '/notifications' && {}", has("[data-test^=notification-mark-read]"))).await;
+        let before = p.eval("document.querySelectorAll('[data-test^=notification-list-item]').length").await.as_u64().unwrap();
+        person_clicks(&p, "[data-test^=notification-mark-read]").await;
+        p.wait_for(&format!("document.querySelectorAll('[data-test^=notification-list-item]').length === {}", before - 1)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    })
+    .await
+    .unwrap();
+    let recorded_api_calls = std::fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains(" /")).count();
+    let recorded_unexpected = frontend_hits()["unexpected"].as_u64().unwrap();
+    drop(api); // the API is gone from here on
+    let trap = Trap::listen(3001);
+
+    let session = FileStore::new(o.session_dir.parent().unwrap()).load(o.session_dir.file_name().unwrap().to_str().unwrap()).unwrap();
+    let actions: Vec<&Action> = session.records.iter().filter_map(|r| match &r.event { Event::Action(a) => Some(a), _ => None }).collect();
+    println!("=== recording {} ===\n{} records, {} actions, the API served {recorded_api_calls} requests, the file server saw {recorded_unexpected} request(s) that were not files or pages {}", session.id, session.records.len(), actions.len(), frontend_hits()["last"]);
+    for a in &actions {
+        println!("  {:?} {:<40} {:?}", a.action, a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution);
+    }
+    for r in &session.records {
+        match &r.event {
+            Event::Exchange(e) if tf_analyze::is_api(e) || e.method != "GET" => println!("  {:<7} {:<8} {} {:?} {:?} {:?}", e.method, e.resource_type, e.url, e.status, e.body, e.attribution),
+            Event::Warning { code, detail } => println!("  warning {code:?}: {detail}"),
+            Event::Navigation { url } => println!("  document {url}"),
+            _ => {}
+        }
+    }
+
+    let (code, text, project) = generate(&o.session_dir, &[]);
+    println!("=== generate (exit {code}) ===\n{text}\n=== flow.spec.ts ===\n{}", std::fs::read_to_string(project.join("flow.spec.ts")).unwrap_or_default());
+    let gen = json_file(&project.join("traceforge-report.json"));
+
+    let (code, text, r) = verify(&project, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
+    println!("=== verify (exit {code}) ===\n{text}\n=== traceforge-replay.json ===\n{}", serde_json::to_string_pretty(&r).unwrap());
+    let after = frontend_hits();
+    let count = |v: &Value, k: &str| v[k].as_array().map_or(0, Vec::len);
+    println!("=== run summary ===\nsession {} | recorded actions {} | generated actions {} | expected requests {} | fixtures served {} | failed or unmatched requests {} | connections to port 3001 {} | requests to the file server that were not files or pages {} | status {}",
+        session.id, actions.len(), count(&gen, "generated_actions"), count(&r, "expected_requests"), count(&r, "served_fixtures"), count(&r, "unexpected_requests") + count(&r, "missing_fixtures"),
+        trap.hits(), after["unexpected"].as_u64().unwrap() - recorded_unexpected, r["status"]);
+    // Whatever the replay's verdict, nothing may have reached where the API was, or asked the file server for anything but files.
+    assert_eq!(trap.hits(), 0, "port 3001 was contacted: {:?}", trap.said());
+    assert_eq!(after["unexpected"].as_u64().unwrap(), recorded_unexpected, "the file server was asked for something that is not a file or a page: {}", after["last"]);
+    scan_dir(&project);
+    drop(files);
+}
