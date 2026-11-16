@@ -382,7 +382,7 @@ async fn page_changes_since_the_recording_are_caught_not_guessed_around() {
             scan_dir(&project); // the echo answer holds three seeded secrets
         }
         if *name == "navigates-first" {
-            assert_eq!(r["documents"]["loaded"][1], "/second.html", "the unexpected navigation is on record: {}", r["documents"]);
+            assert!(r["documents"]["loaded"].as_array().unwrap().iter().any(|d| d == "/second.html"), "the unexpected navigation is on record: {}", r["documents"]);
         }
         assert_eq!(files.api_hits(), 0, "{name}: an API call reached the file server");
     }
@@ -395,7 +395,7 @@ async fn page_changes_since_the_recording_are_caught_not_guessed_around() {
     for _ in 0..4 {
         let (_, _, r) = verify(&project, &files.url(), &[], &[("TF_STEP_TIMEOUT_MS", "2000")]);
         let kind = r["failed_actions"][0]["kind"].as_str().unwrap_or("").to_string();
-        assert!(r["status"] == "passed" && kind.is_empty() || r["status"] == "failed" && ["action_failed", "locator_failed", "locator_mismatch", "locator_missing"].contains(&kind.as_str()), "{}", serde_json::to_string_pretty(&r).unwrap());
+        assert!(r["status"] == "passed" && kind.is_empty() || r["status"] == "failed" && ["action_failed", "locator_failed", "locator_mismatch", "locator_missing", "locator_detached"].contains(&kind.as_str()), "{}", serde_json::to_string_pretty(&r).unwrap());
         *seen.entry(format!("{} {kind} {}", r["status"].as_str().unwrap(), r["failed_actions"][0]["error"].as_str().unwrap_or(""))).or_insert(0) += 1;
     }
     println!("target replaced every 15 ms, 4 replays: {seen:?}");

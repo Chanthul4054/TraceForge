@@ -212,6 +212,7 @@ export async function install(page: Page, fixtures: Fixture[], origin: string) {
       let verified = false;
       if (target) {
         const now = await el!.evaluate(observe, target.path).catch(e => fail('locator_failed', String(e).split('\n')[0]));
+        if (!(await el!.evaluate((e: Element) => e.isConnected).catch(() => false))) fail('locator_detached', 'the located element was removed from the page before it could be checked; the page keeps replacing it');
         const keys = [...new Set([...Object.keys(target.attrs), ...Object.keys(now.attrs)])].sort();
         const diff = [
           ...(now.tag !== target.tag ? [`tag: recorded <${target.tag}>, found <${now.tag}>`] : []),
