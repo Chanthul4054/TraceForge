@@ -9,3 +9,4 @@ tf-model.workspace = true
 tf-redact.workspace = true
 tf-analyze.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true

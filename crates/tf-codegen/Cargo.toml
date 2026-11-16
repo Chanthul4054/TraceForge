@@ -10,3 +10,6 @@ tf-analyze.workspace = true
 tf-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tf-redact.workspace = true

@@ -1,4 +1,4 @@
-//! Where sessions are kept. One interface, one backend today (`file`), SQLite on Day 5.
+//! Where sessions are kept. One interface, two backends: `file` (one directory per session) and `sqlite`.
 //!
 //! The contract every backend keeps:
 //!
@@ -19,6 +19,28 @@ use tf_redact::{Redacted, Redactor};
 
 pub mod contract;
 pub mod file;
+pub mod sqlite;
+mod steps;
+
+/// A session id is a plain name in every backend: it becomes a directory name in one and must stay importable there.
+pub(crate) fn check_id(id: &str) -> Result<(), SessionError> {
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':']) {
+        return Err(SessionError::BadId(id.to_string()));
+    }
+    Ok(())
+}
+
+/// Copy a finalised session from one store to another, through the contract only: load, append, finalise.
+/// This is how sessions kept as files are brought into a database.
+pub fn copy<A: SessionStore, B: SessionStore>(from: &A, to: &B, id: &str) -> Result<(), SessionError> {
+    let session = from.load(id)?;
+    let mut redactor = Redactor::new();
+    let mut sink = to.create(id)?;
+    for r in &session.records {
+        sink.append(&redactor.seal(r)).map_err(SessionError::Io)?;
+    }
+    sink.finalize(&mut redactor).map_err(SessionError::Io)
+}
 
 /// A finalised session, as every consumer sees it.
 #[derive(Debug, Clone, PartialEq)]

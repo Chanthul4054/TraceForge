@@ -5,7 +5,6 @@
 //! secret learned during the session. A directory with only the partial file is a quarantined session:
 //! `load_session` refuses it, so nothing downstream can use or export it by accident. `recover` rebuilds a
 //! usable (and flagged) session from it; `discard` deletes it.
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -95,50 +94,23 @@ fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
     {
         let partial = dir.join(PARTIAL);
 
-        // Pass 1: attribution needs timing and identity only. A torn last line (killed mid-write) is skipped.
-        let mut light: Vec<Record> = Vec::new();
-        for line in BufReader::new(File::open(&partial)?).lines() {
-            if let Ok(mut r) = serde_json::from_str::<Record>(&line?) {
-                if let Event::Exchange(e) = &mut r.event {
-                    (e.req_body, e.res_body) = (None, None);
-                    e.req_headers.clear();
-                    e.res_headers.clear();
-                }
-                light.push(r);
-            }
-        }
-        tf_analyze::attribute(&mut light);
-        // Locator results that arrived after their action, by action id.
-        let resolved: HashMap<u64, (Vec<Locator>, Resolution)> = light.iter().filter_map(|r| match &r.event { Event::LocatorResolved { action_id, locators, resolution } => Some((*action_id, (locators.clone(), resolution.clone()))), _ => None }).collect();
-        let attribution: HashMap<u64, Attribution> = light.into_iter().filter_map(|r| match r.event { Event::Exchange(e) => Some((r.seq, e.attribution)), _ => None }).collect();
+        // Pass 1 reads the file once for attribution; a torn last line (killed mid-write) is skipped.
+        let plan = crate::steps::Finalizer::new(BufReader::new(File::open(&partial)?).lines().map_while(Result::ok));
 
         // Pass 2: apply attribution and seal each record again, now with every secret the session revealed.
         let tmp = dir.join(TMP);
         let mut out = BufWriter::new(File::create(&tmp)?);
         for line in BufReader::new(File::open(&partial)?).lines() {
-            let Ok(mut r) = serde_json::from_str::<Record>(&line?) else { continue };
-            if let Event::Exchange(e) = &mut r.event {
-                if let Some(a) = attribution.get(&r.seq) {
-                    e.attribution = a.clone();
+            let sealed = match plan.seal(&line?, redactor) {
+                Ok(Some(sealed)) => sealed,
+                Ok(None) => continue,
+                Err(e) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
                 }
-            }
-            // No action leaves finalisation pending: it has its result, or it says why it has none.
-            if let Event::Action(a) = &mut r.event {
-                if a.resolution == Resolution::Pending {
-                    (a.locators, a.resolution) = match resolved.get(&a.id) {
-                        Some((l, r)) if *r != Resolution::Pending => (l.clone(), r.clone()),
-                        _ => (vec![], Resolution::Unresolved { reason: "the recording ended before the target could be verified".into() }),
-                    };
-                }
-            }
-            let sealed = redactor.seal(&r);
-            // Never publish a session a reader cannot parse.
-            if serde_json::from_str::<Record>(sealed.as_str()).is_err() {
-                drop(out);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("record {} is not valid after the final redaction pass; session left quarantined", r.seq)));
-            }
-            out.write_all(sealed.as_str().as_bytes())?;
+            };
+            out.write_all(sealed.as_bytes())?;
             out.write_all(b"\n")?;
         }
         out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -165,36 +137,24 @@ pub fn recover(dir: &Path) -> Result<PathBuf, SessionError> {
     if !is_quarantined(dir) {
         return Err(SessionError::NotQuarantined(dir.to_path_buf()));
     }
-    let partial = dir.join(PARTIAL);
-    let records = || -> io::Result<_> { Ok(BufReader::new(File::open(&partial)?).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Record>(&l).ok())) };
-    let mut redactor = Redactor::new();
-    for mut r in records().map_err(SessionError::Io)? {
-        redactor.event(&mut r.event);
-    }
-    let tmp = dir.join(SCRUB_TMP);
-    let rebuilt = (|| -> io::Result<()> {
+    let (partial, tmp) = (dir.join(PARTIAL), dir.join(SCRUB_TMP));
+    let rebuilt = (|| -> io::Result<Redactor> {
         let mut out = BufWriter::new(File::create(&tmp)?);
-        let (mut seq, mut wall_ms, mut ended) = (0, 0.0, false);
-        let put = |out: &mut BufWriter<File>, redactor: &mut Redactor, r: Record| -> io::Result<()> {
-            out.write_all(redactor.seal(&r).as_str().as_bytes())?;
+        let redactor = crate::steps::rebuild(|| Ok(BufReader::new(File::open(&partial)?).lines().map_while(Result::ok)), |line| {
+            out.write_all(line.as_bytes())?;
             out.write_all(b"\n")
-        };
-        for mut r in records()? {
-            redactor.event(&mut r.event);
-            (seq, wall_ms, ended) = (r.seq, r.wall_ms, matches!(r.event, Event::SessionEnded { .. }));
-            put(&mut out, &mut redactor, r)?;
-        }
-        put(&mut out, &mut redactor, Record { seq: seq + 1, wall_ms, event: Event::Warning { code: WarningCode::RecoveredSession, detail: "rebuilt from an interrupted recording; review before sharing".into() } })?;
-        if !ended {
-            put(&mut out, &mut redactor, Record { seq: seq + 2, wall_ms, event: Event::SessionEnded { reason: EndReason::Interrupted } })?;
-        }
+        })?;
         out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, &partial)
+        std::fs::rename(&tmp, &partial)?;
+        Ok(redactor)
     })();
-    if let Err(e) = rebuilt {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(SessionError::Io(e)); // the session stays quarantined, untouched
-    }
+    let mut redactor = match rebuilt {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SessionError::Io(e)); // the session stays quarantined, untouched
+        }
+    };
     finalize_dir(dir, &mut redactor).map_err(SessionError::Io)
 }
 
@@ -244,9 +204,7 @@ impl FileStore {
     }
     /// The id becomes a directory name, so it must be one: no separators, no drive, not `.` or `..`.
     fn dir(&self, id: &str) -> Result<PathBuf, SessionError> {
-        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':']) {
-            return Err(SessionError::BadId(id.to_string()));
-        }
+        crate::check_id(id)?;
         Ok(self.root.join(id))
     }
     pub fn path(&self, id: &str) -> Result<PathBuf, SessionError> {
