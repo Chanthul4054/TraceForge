@@ -563,3 +563,76 @@ async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
         assert_eq!(traceforge(&bad, &[]).0, 2, "{bad:?}");
     }
 }
+
+/// Day 5: the ways a page can talk to a server other than fetch/XHR. One recording, then the page tries each
+/// door on load. The file server counts every `/api/` request it receives, whatever made it: the count must
+/// stay 0, and a refused request must be on record.
+#[tokio::test(flavor = "multi_thread")]
+async fn api_traffic_has_no_way_out_of_a_replay() {
+    let backend = Server::start_in(4580, false, &frontend("replay-doors-v1", PANEL));
+    let session = record_flow("replay-doors", &backend, |p| async move {
+        p.click_like_a_user("#save").await;
+        p.wait_for(&format!("{OUT}.includes('youSent')")).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    })
+    .await;
+    drop(backend);
+    let trap = Trap::listen(4580);
+    let (code, text, project) = generate(&session, &[]);
+    assert!(code == 0, "{text}");
+    let spec = std::fs::read_to_string(project.join("flow.spec.ts")).unwrap();
+    assert!(spec.contains(r#"const frontend = ["/", "#) && spec.contains("origin, frontend);"), "the application's own files, as recorded, are in the test:\n{spec}");
+
+    let extra = |html: &str| PANEL.replace("<!--EXTRA-->", html);
+    // (name, what the page does on load, status, kind of the refusal, a phrase of it)
+    let doors: Vec<(&str, &str, &str, &str, &str)> = vec![
+        ("image", r#"<img src="/api/blob?i=1&size=10">"#, "failed", "api_like", "GET /api/blob?i=…&size=… (image) was refused: its path is under /api"),
+        ("script", r#"<script src="/api/echo"></script>"#, "failed", "api_like", "(script) was refused"),
+        ("stylesheet", r#"<link rel="stylesheet" href="/api/echo">"#, "failed", "api_like", "(stylesheet) was refused"),
+        ("frame", r#"<iframe src="/api/echo"></iframe>"#, "failed", "api_like", "(document) was refused"),
+        ("navigation", "<script>if (!sessionStorage.went) { sessionStorage.went = 1; location.href = '/api/echo'; }</script>", "failed", "api_like", "(document) was refused"),
+        ("event-source", "<script>new EventSource('/api/sse');</script>", "failed", "unsupported", "server-sent events are not recorded"),
+        ("beacon", "<script>navigator.sendBeacon('/api/reflect', 'x');</script>", "failed", "unsupported", "beacons are not recorded"),
+        ("form-post", r#"<iframe name="f"></iframe><form id="fm" method="post" action="/api/reflect" target="f"><input name="a" value="1"></form><script>document.getElementById('fm').submit();</script>"#, "failed", "unexpected", "POST /api/reflect (document) was refused"),
+        ("websocket", "<script>new WebSocket('ws://' + location.host + '/ws');</script>", "failed", "websocket", "WebSocket traffic is not recorded"),
+        ("worker", "<script>new Worker('/worker.js');</script>", "failed", "unmatched", "no recorded answer for GET /api/echo?cause=…"),
+        ("other-window", "<script>window.open('/api/echo');</script>", "failed", "unsupported", "opened another window or tab"),
+        ("fetch-to-another-origin", "<script>fetch('http://127.0.0.1:' + location.port + '/api/echo').catch(() => {});</script>", "failed", "unmatched", "no recorded answer for GET http://127.0.0.1:"),
+        ("redirect-to-the-api", r#"<img src="/__redirect?to=/api/blob%3Fi%3D1">"#, "failed", "redirect", "the server redirected it to /api/blob"),
+        ("redirect-to-another-origin", r#"<img src="/__redirect?to=http://127.0.0.1:9/x.png">"#, "failed", "redirect", "the server redirected it to another origin (http://127.0.0.1:9)"),
+        // The worker script is never fetched (service workers are blocked); the call the page then makes itself is refused.
+        ("service-worker", "<script>navigator.serviceWorker.register('/sw.js').then(() => fetch('/api/echo?cause=sw')).catch(() => {});</script>", "failed", "unmatched", "no recorded answer for GET /api/echo?cause=…"),
+        // Another origin is blocked and listed; it is not a failure by itself.
+        ("image-from-another-origin", "<script>new Image().src = 'http://127.0.0.1:' + location.port + '/api/blob';</script>", "passed", "", ""),
+        // Legitimate files the recording never saw (a rebuilt frontend) are not blocked; they are listed.
+        ("new-files", r#"<script src="/extra.js"></script><img src="/logo.svg">"#, "passed", "", ""),
+        ("redirect-to-a-file", r#"<script src="/__redirect?to=/extra.js"></script>"#, "passed", "", ""),
+    ];
+    for (i, (name, html, status, kind, phrase)) in doors.iter().enumerate() {
+        let dir = frontend(&format!("replay-doors-{name}"), &extra(html));
+        std::fs::write(dir.join("worker.js"), "fetch('/api/echo?cause=worker').catch(() => {});").unwrap();
+        std::fs::write(dir.join("sw.js"), "fetch('/api/echo?cause=sw-install').catch(() => {}); self.addEventListener('fetch', () => {});").unwrap();
+        std::fs::write(dir.join("extra.js"), "document.documentElement.dataset.extra = '1';").unwrap();
+        std::fs::write(dir.join("logo.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+        let files = Server::start_in(4581 + i as u16, true, &dir);
+        let (_, text, r) = verify(&project, &files.url(), &[], &[("TF_STEP_TIMEOUT_MS", "2000")]);
+        let refused = r["unexpected_requests"].as_array().unwrap();
+        let said = format!("{}\n{}", strings(&r["failures"]), strings(&r["warnings"]));
+        println!("{name:<28} {:<8} {:<12} api calls received: {}  {}", r["status"].as_str().unwrap(), refused.first().map_or("-", |u| u["kind"].as_str().unwrap()), files.api_hits(), said.lines().next().unwrap_or(""));
+        assert_eq!(files.api_hits(), 0, "{name}: an API request reached the server\n{text}");
+        assert_eq!(r["status"], *status, "{name}: {text}");
+        if !kind.is_empty() {
+            assert!(refused.iter().any(|u| u["kind"] == *kind && u["what"].as_str().unwrap().contains(phrase)), "{name}: expected {kind} with {phrase:?} in {}", serde_json::to_string_pretty(refused).unwrap());
+            assert_eq!(r["replay_verified"], false);
+        }
+        match *name {
+            "image-from-another-origin" => assert!(said.contains("request(s) to other origins were blocked") && r["external_requests"]["requests_to_other_origins_blocked"][0].as_str().unwrap().contains("/api/blob"), "{said}"),
+            "new-files" => assert!(said.contains("2 file(s) were fetched from the base URL that the recording did not see: GET /extra.js (script), GET /logo.svg (image)"), "{said}"),
+            "redirect-to-a-file" => assert!(said.contains("GET /__redirect?to=… (script)"), "{said}"),
+            "service-worker" => assert!(!r["external_requests"]["application_files_fetched_from_the_base_url"].as_array().unwrap().iter().any(|u| u.as_str().unwrap().contains("sw.js")), "the service worker was never fetched"),
+            _ => {}
+        }
+        no_seeded_secret(name, serde_json::to_string(&r).unwrap().as_bytes());
+    }
+    assert_eq!(trap.hits(), 0);
+}

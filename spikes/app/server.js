@@ -69,6 +69,7 @@ function api(req, res, u, p, body) {
 const handler = (req, res) => {
   const u = new URL(req.url, 'http://x'), p = u.pathname;
   if (p === '/__hits') return json(res, 200, { apiHits, blobHits });
+  if (p === '/__redirect') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); } // a frontend server that redirects, for replay tests
   if (p.startsWith('/api/')) {
     apiHits++;
     if (staticOnly) return json(res, 503, { error: 'api disabled' });

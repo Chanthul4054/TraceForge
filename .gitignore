@@ -4,3 +4,4 @@ spikes/out/
 spikes/replay/test-results/
 spikes/replay/flow.spec.ts
 spikes/replay/flow.fixtures.json
+reference/

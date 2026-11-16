@@ -96,7 +96,8 @@ const observe = (el: Element, path: number[]): Target & { located: boolean } => 
   return { located: !!at, tag: e.tagName.toLowerCase(), attrs, text: text.replace(/\s+/g, ' ').trim().slice(0, 80), path: pathOf(e) };
 };
 
-export async function install(page: Page, fixtures: Fixture[], origin: string) {
+// `frontend`: paths of the application's own files (documents, scripts, images...) as the recording saw them.
+export async function install(page: Page, fixtures: Fixture[], origin: string, frontend: string[] = []) {
   const problems: string[] = [];
   const file = process.env.TF_REPLAY_LOG;
   const log = (e: object) => { if (file) appendFileSync(file, JSON.stringify({ at: Date.now(), ...e }) + '\n'); };
@@ -126,21 +127,54 @@ export async function install(page: Page, fixtures: Fixture[], origin: string) {
     return won;
   };
 
+  // ── What may reach the server that supplies the application's files ──
+  // Only GET requests for those files. A path whose first segment the recording shows used by API calls is an
+  // API path whatever asks for it (an <img>, a <script>, a frame, a navigation), unless that exact path was one
+  // of the application's files when recorded.
+  const apiRoots = new Set(fixtures.filter(f => f.url.startsWith('/')).map(f => '/' + f.url.split('?')[0].split('/')[1]));
+  const notFrontend = (path: string): string | null =>
+    frontend.some(f => like(f, path, '[^/]*')) ? null
+      : apiRoots.has('/' + path.split('/')[1]) ? `its path is under /${path.split('/')[1]}, which the recording shows used by API calls, and it was not one of the application's files when recorded`
+      : null;
+  // Channels that carry data and are never recorded: refused wherever they point.
+  const unrecorded: Record<string, string> = { eventsource: 'server-sent events are not recorded', ping: 'beacons are not recorded', websocket: 'WebSocket traffic is not recorded' };
+  const context: any = page.context();
+
   log({ t: 'install', origin, fixtures: fixtures.length });
+  // Another window or tab is outside what was recorded. Its requests are held to the same rules.
+  context.on('page', (p: Page) => { if (p !== page) problem('unsupported', 'the page opened another window or tab; only one page is recorded and replayed'); });
   page.on('domcontentloaded', () => { const u = new URL(page.url()); log({ t: 'document', url: u.origin === origin ? u.pathname + u.search : u.origin + u.pathname + u.search }); });
   // WebSocket traffic is not recorded, so it cannot be replayed; it must not reach a server either.
-  if ((page as any).routeWebSocket) await (page as any).routeWebSocket(/.*/, (ws: any) => { problem('websocket', `the page opened a WebSocket (${new URL(ws.url()).pathname}); WebSocket traffic is not recorded and is not replayed`); ws.close(); });
+  if (context.routeWebSocket) await context.routeWebSocket(/.*/, (ws: any) => { problem('websocket', `the page opened a WebSocket (${new URL(ws.url()).pathname}); WebSocket traffic is not recorded and is not replayed`); ws.close(); });
 
-  await page.route('**/*', async (route: Route) => {
+  // On the whole browser context, not the page: a window the page opens is not a way round.
+  await context.route('**/*', async (route: Route) => {
     const req = route.request(), u = new URL(req.url()), type = req.resourceType(), method = req.method();
     const url = u.origin === origin ? u.pathname + u.search : u.origin + u.pathname + u.search;
     const shown = url.replace(/=[^&]*/g, '=…'); // values the replayed page made up are not written anywhere
     // The application's own files come from the server under test. Other origins are not contacted.
     if (type !== 'fetch' && type !== 'xhr') {
+      const refuse = (kind: string, why: string) => { problem(kind, `${method} ${shown} (${type}) was refused: ${why}`, { method, url: shown, type }); return route.abort('failed'); };
+      if (unrecorded[type]) return refuse('unsupported', `${unrecorded[type]}, so there is no answer to replay, and it is not passed to a server`);
       if (u.origin !== origin) { log({ t: 'request', outcome: 'blocked_origin', method, url: shown, type }); return route.abort('blockedbyclient'); }
-      if (method !== 'GET') { problem('unexpected', `${method} ${shown} (${type}) is not a fetch/XHR call: it has no recorded answer and is not passed to a server`, { method, url: shown }); return route.abort('failed'); }
-      log({ t: 'request', outcome: 'frontend', method, url: shown, type });
-      return route.continue();
+      if (method !== 'GET') return refuse('unexpected', 'it is not a fetch/XHR call, so it has no recorded answer, and only GET requests for the application\'s own files are passed to the server');
+      const api = notFrontend(u.pathname);
+      if (api) return refuse('api_like', api);
+      // Fetched here, one hop at a time: the browser follows a redirect without asking, and it could lead anywhere.
+      try {
+        const first = await route.fetch({ maxRedirects: 0 });
+        for (let hop = first, n = 0; hop.status() >= 300 && hop.status() < 400 && hop.headers()['location']; n++) {
+          const to = new URL(hop.headers()['location'], hop.url());
+          const bad = n >= 5 ? 'more than five times' : to.origin !== origin ? `to another origin (${to.origin})` : notFrontend(to.pathname) && `to ${to.pathname}: ${notFrontend(to.pathname)}`;
+          if (bad) return refuse('redirect', `the server redirected it ${bad}`);
+          hop = await route.fetch({ url: to.href, maxRedirects: 0 });
+        }
+        log({ t: 'request', outcome: 'frontend', method, url: shown, type, recorded: frontend.some(f => like(f, u.pathname, '[^/]*')) });
+        return await route.fulfill({ response: first });
+      } catch (e) { // the server is gone, or the page went away
+        log({ t: 'request', outcome: 'frontend_failed', method, url: shown, type, error: String(e).split('\n')[0] });
+        return route.abort('failed').catch(() => {});
+      }
     }
     const r = shape(method, url, req.postData(), req.headers()['content-type'] ?? '');
     const hits = known.filter(k => differs(k, r) === null), keys = [...new Set(hits.map(k => k.key))];

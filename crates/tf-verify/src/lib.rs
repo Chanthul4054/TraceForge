@@ -203,10 +203,6 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
     for p in of("problem") {
         let (kind, what) = (text(&p["kind"]), text(&p["text"]).to_string());
         match kind {
-            "unmatched" | "ambiguous" | "extra" | "unexpected" | "websocket" => {
-                r.unexpected_requests.push(json!({"kind": kind, "what": what}));
-                failures.push(what);
-            }
             "timeout" => {
                 r.timeouts.push(json!({"fixture": p["fixture"], "the_page_made_the_call": p["made"], "what": what}));
                 failures.push(what);
@@ -216,7 +212,11 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
                 failures.push(what);
             }
             "unavailable" => gaps.push(what),
-            _ => failures.push(what),
+            // No recorded answer, an ambiguous one, a call too many, or a request replay refuses on principle.
+            _ => {
+                r.unexpected_requests.push(json!({"kind": kind, "what": what}));
+                failures.push(what);
+            }
         }
     }
     for f in &r.expected_requests.clone() {
@@ -241,12 +241,20 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
         v
     };
     let (frontend, blocked) = (unique("frontend"), unique("blocked_origin"));
+    let mut unrecorded: Vec<String> = of("request").filter(|e| e["outcome"] == "frontend" && e["recorded"] == false).map(|e| format!("{} {} ({})", text(&e["method"]), text(&e["url"]), text(&e["type"]))).collect();
+    unrecorded.sort();
+    unrecorded.dedup();
     r.external_requests = json!({
         "fetch_or_xhr_calls_passed_to_a_server": 0,
         "application_files_fetched_from_the_base_url": frontend,
+        "of_which_not_seen_in_the_recording": unrecorded,
+        "refused": r.unexpected_requests.iter().filter(|u| ["api_like", "unsupported", "unexpected", "redirect", "websocket"].contains(&text(&u["kind"]))).map(|u| u["what"].clone()).collect::<Vec<_>>(),
         "requests_to_other_origins_blocked": blocked,
-        "note": "The replay answers or refuses every fetch/XHR call itself. Only GET requests for the application's own documents, scripts and other files go to the base URL; nothing goes anywhere else.",
+        "note": "The replay answers or refuses every fetch/XHR call itself. Only GET requests for the application's own files go to the base URL, and not under a path the recording shows used by API calls. Server-sent events, beacons, WebSockets, other windows, other origins and unchecked redirects are refused.",
     });
+    if !unrecorded.is_empty() {
+        warnings.push(format!("{} file(s) were fetched from the base URL that the recording did not see: {}", unrecorded.len(), unrecorded.join(", ")));
+    }
     if !blocked.is_empty() {
         warnings.push(format!("{} request(s) to other origins were blocked; a page that needs them behaves differently", blocked.len()));
     }

@@ -10,13 +10,15 @@ const { install } = await import(pathToFileURL(join(dir, 'traceforge-routes.ts')
 const fixtures = JSON.parse(readFileSync(join(dir, 'flow.fixtures.json'), 'utf8'));
 let handler;
 process.env.TF_REPLAY_LOG = join(dir, 'log.ndjson');
-const tf = await install({ route: async (_pattern, h) => { handler = h; }, on: () => {} }, fixtures, origin);
+const context = { route: async (_pattern, h) => { handler = h; }, on: () => {} };
+const tf = await install({ context: () => context, on: () => {} }, fixtures, origin, existsSync(join(dir, 'frontend.json')) ? JSON.parse(readFileSync(join(dir, 'frontend.json'), 'utf8')) : []);
 const got = [], began = performance.now();
 for (const r of JSON.parse(readFileSync(join(dir, 'requests.json'), 'utf8'))) {
   let result;
   await handler({
     request: () => ({ url: () => r.url, method: () => r.method, resourceType: () => r.type ?? 'fetch', postData: () => r.body ?? null, headers: () => r.headers ?? {} }),
-    fulfill: async o => { result = { status: o.status, body: o.body, headers: o.headers }; },
+    fulfill: async o => { result = o.response ? { continue: true } : { status: o.status, body: o.body, headers: o.headers }; },
+    fetch: async (o = {}) => ({ status: () => (r.redirect && !o.url ? 302 : 200), headers: () => (r.redirect && !o.url ? { location: r.redirect } : {}), url: () => o.url ?? r.url }),
     abort: async code => { result = { abort: code }; },
     continue: async () => { result = { continue: true }; },
   });
