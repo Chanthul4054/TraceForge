@@ -19,6 +19,7 @@ tf-analyze.workspace = true
 tf-capture.workspace = true
 tf-store.workspace = true
 tf-codegen.workspace = true
+tf-verify.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 

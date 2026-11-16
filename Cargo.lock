@@ -207,6 +207,7 @@ dependencies = [
  "tf-model",
  "tf-redact",
  "tf-store",
+ "tf-verify",
  "tokio",
 ]
 
@@ -249,6 +250,14 @@ dependencies = [
  "tf-analyze",
  "tf-model",
  "tf-redact",
+]
+
+[[package]]
+name = "tf-verify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

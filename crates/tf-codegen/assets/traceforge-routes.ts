@@ -99,7 +99,7 @@ const observe = (el: Element, path: number[]): Target & { located: boolean } => 
 export async function install(page: Page, fixtures: Fixture[], origin: string) {
   const problems: string[] = [];
   const file = process.env.TF_REPLAY_LOG;
-  const log = (e: object) => { if (file) appendFileSync(file, JSON.stringify(e) + '\n'); };
+  const log = (e: object) => { if (file) appendFileSync(file, JSON.stringify({ at: Date.now(), ...e }) + '\n'); };
   const problem = (kind: string, text: string, more: object = {}) => { problems.push(text); log({ t: 'problem', kind, text, ...more }); };
   // How long a step waits for its target and for each recorded answer. Never unbounded.
   const limit = Number(process.env.TF_STEP_TIMEOUT_MS) || 10000;

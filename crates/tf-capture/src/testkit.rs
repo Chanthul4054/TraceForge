@@ -77,9 +77,19 @@ impl Server {
     pub fn start_static(port: u16) -> Server {
         Self::spawn(port, true)
     }
+    /// Another frontend directory in place of the test app's own pages; the API is the same.
+    pub fn start_in(port: u16, static_only: bool, public: &std::path::Path) -> Server {
+        Self::spawn_in(port, static_only, Some(public))
+    }
     fn spawn(port: u16, static_only: bool) -> Server {
+        Self::spawn_in(port, static_only, None)
+    }
+    fn spawn_in(port: u16, static_only: bool, public: Option<&std::path::Path>) -> Server {
         let mut c = Command::new("node");
         c.arg(app_dir().join("server.js")).arg(port.to_string());
+        if let Some(p) = public {
+            c.env("TF_PUBLIC", p);
+        }
         if static_only {
             c.arg("--static");
         }

@@ -25,7 +25,8 @@ pub fn generate(session_dir: &Path, out: Option<&Path>, allow_recovered: bool) -
     }
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     // A project left by an earlier run must not outlive a generation that produced none.
-    for name in FILES {
+    // Nor may a replay result: it described the files that are about to be replaced.
+    for name in FILES.into_iter().chain([tf_codegen::REPLAY_REPORT]) {
         let _ = std::fs::remove_file(out.join(name));
     }
     for f in &generation.files {
@@ -65,7 +66,27 @@ pub fn summary(w: &Written) -> String {
     s += &format!("\n{} steps generated, {} fixtures", r.generated_actions.len(), r.fixtures.len());
     s += &format!("\nreport: {}", w.out.join(REPORT).display());
     if w.generation.status != Status::Blocked {
-        s += &format!("\nproject: {}\n  to run it: npm install, then npx playwright test (set TF_BASE if the application is served elsewhere)", w.out.display());
+        s += &format!("\nproject: {}\nreplay: not_run\n  to replay it: npm install in the project, then traceforge verify \"{}\" (--base <url> if the application's files are served elsewhere)", w.out.display(), w.out.display());
     }
     s
+}
+
+/// The first line is the status. `PASSED` appears only when the replay ran and every check held.
+pub fn replay_summary(project: &Path, r: &tf_verify::Report) -> String {
+    let mut s = match r.status {
+        tf_verify::Status::Passed => "PASSED: the generated test replayed the recording and every check held.".to_string(),
+        tf_verify::Status::Failed => "FAILED: the replay ran and did not reproduce the recording.".to_string(),
+        tf_verify::Status::Incomplete => "INCOMPLETE: nothing that was checked was wrong, but part of the recording could not be checked.".to_string(),
+        tf_verify::Status::Blocked => "BLOCKED: the replay could not start.".to_string(),
+        tf_verify::Status::NotRun => "NOT RUN".to_string(),
+    };
+    for (title, items) in [("why", &r.blocked_reasons), ("wrong", &r.failures), ("not checked", &r.gaps), ("warnings", &r.warnings), ("evidence", &r.evidence)] {
+        if !items.is_empty() && (title != "evidence" || r.status != tf_verify::Status::Blocked) {
+            s += &format!("\n{title}:");
+            for i in items.iter().take(20) {
+                s += &format!("\n  {i}");
+            }
+        }
+    }
+    s + &format!("\nreport: {}", project.join(tf_verify::REPORT).display())
 }

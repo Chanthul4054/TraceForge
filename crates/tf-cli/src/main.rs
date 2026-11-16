@@ -4,6 +4,7 @@ use std::time::Duration;
 use traceforge::record::{record, RecordOptions};
 
 const USAGE: &str = "usage: traceforge record <url> [--out <dir>] [--headless] [--duration <seconds>]\n       traceforge generate <session-dir> [--out <dir>] [--allow-recovered]   write a Playwright project from a session
+       traceforge verify <project-dir> [--base <url>] [--playwright <node_modules>] [--timeout <seconds>] [--allow-recovered]   replay the project and report
        traceforge recover <session-dir>   rebuild a session from an interrupted recording\n       traceforge discard <session-dir>   delete an interrupted recording";
 
 struct Args {
@@ -73,11 +74,48 @@ fn generate(args: &[String]) -> ExitCode {
     }
 }
 
+/// Exit code: 0 passed, 3 incomplete, 1 failed or blocked, 2 bad command line.
+fn verify(args: &[String]) -> ExitCode {
+    let (mut dir, mut opts, mut bad) = (None, tf_verify::Options::default(), false);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match (a.as_str(), a.starts_with("--").then(|| args.next()).flatten()) {
+            ("--allow-recovered", _) => opts.allow_recovered = true,
+            ("--base", Some(v)) => opts.base = Some(v.clone()),
+            ("--playwright", Some(v)) => opts.modules = Some(PathBuf::from(v)),
+            ("--timeout", Some(v)) => match v.parse::<f64>() {
+                Ok(s) if s.is_finite() && s > 0.0 => opts.timeout = Duration::from_secs_f64(s),
+                _ => bad = true,
+            },
+            (s, _) if s.starts_with("--") || dir.is_some() => bad = true,
+            (s, _) => dir = Some(PathBuf::from(s)),
+        }
+    }
+    let Some(dir) = dir.filter(|_| !bad) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    // The browser Playwright starts must not outlive this process.
+    if let Err(e) = tf_capture::browser::kill_children_on_exit() {
+        eprintln!("cannot guarantee browser cleanup: {e}");
+        return ExitCode::FAILURE;
+    }
+    let r = tf_verify::verify(&dir, &opts);
+    println!("{}", traceforge::generate::replay_summary(&dir, &r));
+    match r.status {
+        tf_verify::Status::Passed => ExitCode::SUCCESS,
+        tf_verify::Status::Incomplete => ExitCode::from(3),
+        _ => ExitCode::FAILURE,
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(String::as_str) == Some("generate") {
-        return generate(&argv[1..]);
+    match argv.first().map(String::as_str) {
+        Some("generate") => return generate(&argv[1..]),
+        Some("verify") => return verify(&argv[1..]),
+        _ => {}
     }
     if let [cmd, dir] = argv.as_slice() {
         let dir = std::path::Path::new(dir);

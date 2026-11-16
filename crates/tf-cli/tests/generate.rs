@@ -90,7 +90,7 @@ async fn generate_from_a_real_recording() {
     }
     // The sign-in click waits for the login call the recording attributes to it; the password is not in any file.
     let login = report["fixtures"].as_array().unwrap().iter().find(|f| f["url"].as_str().unwrap().starts_with("/api/login")).unwrap();
-    assert!(login["waited_for"] == true && spec.contains(&format!("tf.served({})", login["id"])), "{login}");
+    assert!(login["waited_for"] == true && spec.contains(&format!("step: {}, record: {}, waits: [{}] }}", login["step"], login["attribution"]["action_seq"], login["id"])), "{login}");
     assert!(spec.contains("?? \"tf-redacted\")"), "the secret field is typed from the environment, never from the recording");
     for f in names(&out) {
         let bytes = std::fs::read(out.join(&f)).unwrap();

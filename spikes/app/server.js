@@ -4,7 +4,7 @@ const port = +process.argv[2] || 4417, staticOnly = process.argv.includes('--sta
 const S = require('./seeds.json');
 let apiHits = 0, blobHits = 0;
 const items = [{ id: 1, name: 'Alpha' }, { id: 2, name: 'Beta' }];
-const pub = path.join(__dirname, 'public');
+const pub = process.env.TF_PUBLIC || path.join(__dirname, 'public'); // TF_PUBLIC: another frontend, for replay tests
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript' };
 const json = (res, code, obj, h = {}) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store', ...h }); res.end(JSON.stringify(obj)); };
 
