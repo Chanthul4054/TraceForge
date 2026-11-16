@@ -557,6 +557,13 @@ fn large_session_is_generated_quickly() {
     println!("500 actions and 5,000 exchanges: generated {} files, {:.1} MB, in {} ms ({} build)", g.files.len(), bytes as f64 / 1e6, took.as_millis(), if cfg!(debug_assertions) { "debug" } else { "release" });
     assert_eq!((g.status, g.report.generated_actions.len(), g.report.fixtures.len()), (Status::Complete, 500, 5000));
     assert!(took.as_secs() < 5, "{took:?}");
+
+    // Day 4, also a measurement: the generated helper finding the recorded answer among 5,000, 1,000 times over.
+    let requests: Vec<Value> = (0..1000).map(|n| json!({"method": "GET", "url": format!("{ORIGIN}/api/items/{}?page={}", (n * 7) % 500, n / 500)})).collect();
+    let out = drive(&g, "large", Value::Array(requests));
+    let answered = out["got"].as_array().unwrap().iter().filter(|r| r["status"] == 200).count();
+    println!("1,000 calls matched against 5,000 fixtures in {:.0} ms ({:.2} ms per call), {answered} answered", out["ms"].as_f64().unwrap(), out["ms"].as_f64().unwrap() / 1000.0);
+    assert_eq!((answered, out["problems"].as_array().unwrap().len()), (1000, 0));
 }
 
 /// Day 4: what makes a replayed call "the recorded one". The ten cases of the brief, through the generated helper.
