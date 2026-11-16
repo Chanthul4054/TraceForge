@@ -114,6 +114,10 @@ impl Server {
         s.read_to_string(&mut b).ok()?;
         b.split_once("\r\n\r\n").map(|x| x.1.to_string())
     }
+    /// The most recent /api/* request the server received: method, path, who sent it.
+    pub fn last_api(&self) -> String {
+        self.get("/__hits").and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| v["lastApi"].as_str().map(String::from)).unwrap_or_default()
+    }
     /// Number of /api/* requests the server has received.
     pub fn api_hits(&self) -> u64 {
         self.get("/__hits").and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| v["apiHits"].as_u64()).unwrap_or(0)

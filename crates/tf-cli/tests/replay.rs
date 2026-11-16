@@ -65,21 +65,31 @@ fn strings(v: &Value) -> String {
     v.as_array().map(|a| a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
-/// Stands where the backend stood during the recording and counts whoever connects.
-struct Trap(Arc<AtomicU64>);
+/// Stands where the backend stood during the recording and counts whoever connects, keeping what they sent first.
+struct Trap(Arc<AtomicU64>, Arc<std::sync::Mutex<Vec<String>>>);
 impl Trap {
     fn listen(port: u16) -> Trap {
         let hits = Arc::new(AtomicU64::new(0));
+        let said: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let mut bound = 0;
         for host in ["127.0.0.1", "[::1]"] {
             if let Ok(l) = TcpListener::bind(format!("{host}:{port}")) {
                 bound += 1;
-                let hits = hits.clone();
-                std::thread::spawn(move || for _ in l.incoming() { hits.fetch_add(1, Ordering::SeqCst); });
+                let (hits, said) = (hits.clone(), said.clone());
+                std::thread::spawn(move || for s in l.incoming() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut first = [0u8; 300];
+                    let n = s.ok().and_then(|mut s| { s.set_read_timeout(Some(Duration::from_millis(500))).ok()?; std::io::Read::read(&mut s, &mut first).ok() }).unwrap_or(0);
+                    said.lock().unwrap().push(String::from_utf8_lossy(&first[..n]).into_owned());
+                });
             }
         }
         assert!(bound > 0, "could not listen on the backend's old port {port}");
-        Trap(hits)
+        Trap(hits, said)
+    }
+    /// What each connection sent first: says who it was when the count is not zero.
+    fn said(&self) -> Vec<String> {
+        self.1.lock().unwrap().clone()
     }
     fn hits(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
@@ -187,7 +197,7 @@ async fn reference_flow_replays_offline_and_is_verified() {
 
     // Independent of anything the replay says about itself.
     assert!(recorded_hits >= 9, "the backend did serve the recording ({recorded_hits} calls)");
-    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "nothing reached where the backend was, and the file server received no API call");
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "nothing reached where the backend was, and the file server received no API call; the trap heard {:?}; last API request: {}", trap.said(), files.last_api());
     assert!(report["external_requests"]["application_files_fetched_from_the_base_url"].as_array().unwrap().iter().any(|u| u == "GET /app.js"), "the application's own files did come from the file server");
 
     // What the page showed can only have come from the fixtures: the file server answers 503 to every API call.
@@ -275,7 +285,7 @@ async fn reference_flow_replays_offline_and_is_verified() {
     let (_, text, _) = verify(&dir, &base, &[], &[("TF_STEP_TIMEOUT_MS", "1500"), ("TF_SECRET_STEP_2", &password)]);
     assert!(text.starts_with("FAILED") && !text.contains(&password), "{text}");
     scan_dir(&dir);
-    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "not one of the failing replays fell through to a server");
+    assert_eq!((trap.hits(), files.api_hits()), (0, 0), "not one of the failing replays fell through to a server; the trap heard {:?}; the file server's last API request: {}", trap.said(), files.last_api());
 
     // A new generation removes the replay result: it described files that no longer exist.
     assert!(project.join("traceforge-replay.json").exists());
@@ -600,6 +610,8 @@ async fn api_traffic_has_no_way_out_of_a_replay() {
         ("fetch-to-another-origin", "<script>fetch('http://127.0.0.1:' + location.port + '/api/echo').catch(() => {});</script>", "failed", "unmatched", "no recorded answer for GET http://127.0.0.1:"),
         ("redirect-to-the-api", r#"<img src="/__redirect?to=/api/blob%3Fi%3D1">"#, "failed", "redirect", "the server redirected it to /api/blob"),
         ("redirect-to-another-origin", r#"<img src="/__redirect?to=http://127.0.0.1:9/x.png">"#, "failed", "redirect", "the server redirected it to another origin (http://127.0.0.1:9)"),
+        // A page that calls the API every 3 ms until it is closed: no call slips out while the test is torn down.
+        ("poll-through-teardown", "<script>setInterval(() => fetch('/api/ping').catch(() => {}), 3);</script>", "failed", "unmatched", "no recorded answer for GET /api/ping"),
         // The worker script is never fetched (service workers are blocked); the call the page then makes itself is refused.
         ("service-worker", "<script>navigator.serviceWorker.register('/sw.js').then(() => fetch('/api/echo?cause=sw')).catch(() => {});</script>", "failed", "unmatched", "no recorded answer for GET /api/echo?cause=…"),
         // Another origin is blocked and listed; it is not a failure by itself.
@@ -619,7 +631,7 @@ async fn api_traffic_has_no_way_out_of_a_replay() {
         let refused = r["unexpected_requests"].as_array().unwrap();
         let said = format!("{}\n{}", strings(&r["failures"]), strings(&r["warnings"]));
         println!("{name:<28} {:<8} {:<12} api calls received: {}  {}", r["status"].as_str().unwrap(), refused.first().map_or("-", |u| u["kind"].as_str().unwrap()), files.api_hits(), said.lines().next().unwrap_or(""));
-        assert_eq!(files.api_hits(), 0, "{name}: an API request reached the server\n{text}");
+        assert_eq!(files.api_hits(), 0, "{name}: an API request reached the server: {}\n{text}", files.last_api());
         assert_eq!(r["status"], *status, "{name}: {text}");
         if !kind.is_empty() {
             assert!(refused.iter().any(|u| u["kind"] == *kind && u["what"].as_str().unwrap().contains(phrase)), "{name}: expected {kind} with {phrase:?} in {}", serde_json::to_string_pretty(refused).unwrap());

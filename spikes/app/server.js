@@ -2,7 +2,7 @@
 const http = require('http'), fs = require('fs'), path = require('path');
 const port = +process.argv[2] || 4417, staticOnly = process.argv.includes('--static');
 const S = require('./seeds.json');
-let apiHits = 0, blobHits = 0;
+let apiHits = 0, blobHits = 0, lastApi = ''; // lastApi: what the most recent API request was, for tests that expect none
 const items = [{ id: 1, name: 'Alpha' }, { id: 2, name: 'Beta' }];
 const pub = process.env.TF_PUBLIC || path.join(__dirname, 'public'); // TF_PUBLIC: another frontend, for replay tests
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript' };
@@ -68,10 +68,11 @@ function api(req, res, u, p, body) {
 
 const handler = (req, res) => {
   const u = new URL(req.url, 'http://x'), p = u.pathname;
-  if (p === '/__hits') return json(res, 200, { apiHits, blobHits });
+  if (p === '/__hits') return json(res, 200, { apiHits, blobHits, lastApi });
   if (p === '/__redirect') { res.writeHead(302, { location: u.searchParams.get('to') }); return res.end(); } // a frontend server that redirects, for replay tests
   if (p.startsWith('/api/')) {
     apiHits++;
+    lastApi = `${req.method} ${p} from ${req.headers['user-agent'] || '?'} referer ${req.headers.referer || '-'}`;
     if (staticOnly) return json(res, 503, { error: 'api disabled' });
     let body = ''; req.on('data', c => body += c); req.on('end', () => api(req, res, u, p, body));
     return;
