@@ -70,11 +70,24 @@ fn fixtures(g: &Generation) -> Vec<Value> {
     serde_json::from_str(file(g, "flow.fixtures.json")).unwrap()
 }
 /// The lines of the test body that do something, in order, trimmed.
+/// A generated step is one line: `tf.step({ step, record, waits: [ids] }, page.locator(..), el => el.<call>, <target>)`.
+/// It is shown here as the action followed by the answers it then waits for.
 fn steps(g: &Generation) -> Vec<String> {
-    file(g, "flow.spec.ts").lines().map(str::trim).filter(|l| l.starts_with("await page.") || l.starts_with("page.locator") || l.starts_with("notGenerated(") || l.starts_with("tf.served(")).map(|l| l.trim_end_matches([',', ';']).to_string()).collect()
+    let mut out = Vec::new();
+    for l in file(g, "flow.spec.ts").lines().map(str::trim) {
+        if let Some((head, rest)) = l.split_once("] }, page.locator(").filter(|_| l.starts_with("await test.step(")) {
+            let (locator, call) = rest.split_once(", el => el").unwrap();
+            let call = &call[..call.rfind(", null));").or_else(|| call.rfind(", {\"tag\":")).unwrap()];
+            out.push(format!("await page.locator({locator}{call}"));
+            out.extend(head.rsplit_once("waits: [").unwrap().1.split(", ").filter(|w| !w.is_empty()).map(|id| format!("tf.served({id})")));
+        } else if l.starts_with("await page.") || l.starts_with("notGenerated(") {
+            out.push(l.trim_end_matches(';').to_string());
+        }
+    }
+    out
 }
 fn click(name: &str) -> String {
-    format!("page.locator({}).click()", js(&role(name).selector))
+    format!("await page.locator({}).click()", js(&role(name).selector))
 }
 
 fn replay_dir() -> PathBuf {
@@ -116,15 +129,15 @@ fn t01_simple_complete_session() {
     let g = gen(&b.end());
     assert_eq!((g.status, g.report.coverage, g.report.replay_verified), (Status::Complete, "complete", false));
     assert_eq!(g.files.iter().map(|f| f.path).collect::<Vec<_>>(), ["flow.spec.ts", "flow.fixtures.json", "traceforge-routes.ts", "playwright.config.ts", "package.json", "traceforge-report.json"]);
-    assert_eq!(steps(&g), [r#"await page.goto("/")"#.to_string(), "tf.served(1)".into(), click("Save")]);
+    assert_eq!(steps(&g), [r#"await page.goto("/")"#.to_string(), click("Save"), "tf.served(1)".into()]);
     let spec = file(&g, "flow.spec.ts");
-    assert!(spec.contains(r#"await test.step("1 click getByRole('button', { name: 'Save' })", async () => {"#) && spec.contains("expect(tf.problems).toEqual([]);") && spec.contains("NOT been run"), "{spec}");
+    assert!(spec.contains(r#"await test.step("1 click getByRole('button', { name: 'Save' })", () => tf.step({ step: 1, record: 3, waits: [1] }, page.locator("#) && spec.contains("  await tf.finish();\n  expect(tf.problems).toEqual([]);") && spec.contains("NOT been run"), "{spec}");
     assert!(!spec.contains("waitForTimeout") && spec.contains("replayVerified: false") && !spec.contains("replayVerified: true") && !spec.to_lowercase().contains("passing"), "no sleeps, and no claim that it was run");
     assert!(file(&g, "flow.fixtures.json").contains("\"confidence\": 0.95,"), "numbers are written as recorded");
     assert_eq!(fixtures(&g), vec![json!({
         "id": 1, "seq": 4, "method": "POST", "url": "/api/items?x=1", "requestHeaders": {"accept": "application/json"}, "requestBody": "{\"name\":\"a\"}",
         "response": {"status": 200, "headers": {"content-type": "application/json"}, "body": "{\"id\":7}"}, "abort": null, "unavailable": null,
-        "attribution": {"outcome": "action", "action_seq": 3, "confidence": 0.95, "basis": "sync"}, "step": 1 })]);
+        "attribution": {"outcome": "action", "action_seq": 3, "confidence": 0.95, "basis": "sync"}, "step": 1, "volatile": [], "required": true })]);
     assert!(file(&g, "playwright.config.ts").contains(r#"process.env.TF_BASE ?? "http://app.test:3000""#));
     assert_eq!(serde_json::from_str::<Value>(file(&g, "package.json")).unwrap()["devDependencies"]["@playwright/test"], "1.65.1", "the version whose engine checked the locators");
     let report: Value = serde_json::from_str(file(&g, REPORT)).unwrap();
@@ -187,7 +200,7 @@ fn t04_unresolved_action_stops_the_test_where_it_happened() {
     b.act(ActionKind::Click, "Three", None);
     let g = gen(&b.end());
     assert_eq!((g.status, g.report.coverage), (Status::Incomplete, "incomplete"));
-    assert_eq!(steps(&g)[1..], [format!("await {}", click("One")), format!(r#"notGenerated({lost}, "Click has no verified locator: the page changed before the target could be verified")"#), format!("await {}", click("Three"))]);
+    assert_eq!(steps(&g)[1..], [format!("{}", click("One")), format!(r#"notGenerated({lost}, "Click has no verified locator: the page changed before the target could be verified")"#), format!("{}", click("Three"))]);
     assert_eq!(g.report.blocked_actions, vec![Problem { step: Some(2), seq: lost, what: "click".into(), reason: "Click has no verified locator: the page changed before the target could be verified".into() }]);
     assert_eq!(g.report.locator_problems, g.report.blocked_actions);
     assert_eq!(g.report.generated_actions.iter().map(|s| s.step).collect::<Vec<_>>(), [1, 3], "numbering keeps the gap visible");
@@ -218,7 +231,7 @@ fn t05_several_blockers_are_all_reported_and_all_in_the_test() {
     assert_eq!(g.report.warnings.iter().map(|w| w.what.as_str()).collect::<Vec<_>>(), ["web_socket_not_recorded"]);
     assert_eq!(g.report.generated_actions.iter().map(|s| (s.seq, s.waits_for.clone())).collect::<Vec<_>>(), [(ok, vec![])], "a response that is not there is not waited for");
     let order: Vec<String> = steps(&g)[1..].iter().map(|l| l.split(',').next().unwrap().to_string()).collect();
-    assert_eq!(order, [format!("notGenerated({unresolved}"), format!("notGenerated({upload}"), format!("notGenerated({pending}"), format!("notGenerated({framed}"), format!("notGenerated({escape}"), format!("notGenerated({valueless}"), format!("await {}", click("Save"))]);
+    assert_eq!(order, [format!("notGenerated({unresolved}"), format!("notGenerated({upload}"), format!("notGenerated({pending}"), format!("notGenerated({framed}"), format!("notGenerated({escape}"), format!("notGenerated({valueless}"), format!("{}", click("Save"))]);
     playwright_accepts(&g, "t05");
 }
 
@@ -230,7 +243,7 @@ fn t06_unsupported_interaction_is_a_failing_step_not_a_gap() {
     b.act(ActionKind::Click, "Close", None);
     let g = gen(&b.end());
     assert_eq!(g.status, Status::Incomplete);
-    assert_eq!(steps(&g)[1..], [format!("await {}", click("Open")), format!(r#"notGenerated({multi}, "the recorder saw an interaction it does not record: multi-select")"#), format!("await {}", click("Close"))]);
+    assert_eq!(steps(&g)[1..], [format!("{}", click("Open")), format!(r#"notGenerated({multi}, "the recorder saw an interaction it does not record: multi-select")"#), format!("{}", click("Close"))]);
     assert_eq!(g.report.unsupported_interactions, vec![Problem { step: Some(2), seq: multi, what: "unsupported interaction".into(), reason: "the recorder saw an interaction it does not record: multi-select".into() }]);
     assert!(g.report.blocked_actions.is_empty());
 }
@@ -248,7 +261,7 @@ fn t07_a_step_waits_only_for_requests_the_recording_gives_it_with_confidence() {
     b.api("GET", "/api/poll", None, "5", Attribution::Background);
     let g = gen(&b.end());
     assert_eq!(g.status, Status::Complete, "uncertain causes do not remove anything from the test: every call still has its recorded answer");
-    assert_eq!(steps(&g)[1..], ["tf.served(1)".to_string(), click("A"), format!("await {}", click("B"))]);
+    assert_eq!(steps(&g)[1..], [click("A"), "tf.served(1)".to_string(), click("B")]);
     assert_eq!(g.report.fixtures.iter().map(|f| (f.seq, f.step, f.waited_for)).collect::<Vec<_>>(), [(a_req, Some(1), true), (ambiguous, None, false), (weak, Some(2), false), (orphan, None, false), (orphan + 1, None, false)]);
     assert_eq!(g.report.attribution_review.iter().map(|p| p.seq).collect::<Vec<_>>(), [ambiguous, weak, orphan]);
     assert!(g.report.attribution_review[0].reason.contains(&format!("[{a}, {click_b}]")), "{}", g.report.attribution_review[0].reason);
@@ -266,13 +279,13 @@ fn t08_repeated_requests_to_one_endpoint_get_their_own_answers_in_order() {
     b.api("GET", "/api/items", None, r#"["a","b"]"#, Attribution::Action { action_seq: add, confidence: 0.9, basis: Basis::Chain });
     b.api("POST", "/api/items", Some(r#"{"name":"c"}"#), r#"{"id":3}"#, Attribution::Unattributed);
     let g = gen(&b.end());
-    assert_eq!(steps(&g)[1..], ["tf.served(1)".to_string(), click("Load"), "tf.served(2)".into(), "tf.served(3)".into(), click("Add")]);
+    assert_eq!(steps(&g)[1..], [click("Load"), "tf.served(1)".to_string(), click("Add"), "tf.served(2)".into(), "tf.served(3)".into()]);
     let get = |body: Option<&str>| json!({"method": if body.is_some() { "POST" } else { "GET" }, "url": format!("{ORIGIN}/api/items"), "body": body});
-    // list, create, list again, list a third time (the last answer repeats), then the two creates told apart by body.
+    // list, create, list again, list a third time (recorded twice: refused, Day 4), then the two creates told apart by body.
     let out = drive(&g, "t08", json!([get(None), get(Some(r#"{"name":"b"}"#)), get(None), get(None), get(Some(r#"{"name":"c"}"#)), get(Some(r#"{"name":"zzz"}"#))]));
-    assert_eq!(out["got"].as_array().unwrap().iter().map(|r| r["body"].as_str().unwrap_or("-")).collect::<Vec<_>>(), [r#"["a"]"#, r#"{"id":2}"#, r#"["a","b"]"#, r#"["a","b"]"#, r#"{"id":3}"#, "-"]);
-    assert_eq!(out["got"][5], json!({"abort": "failed"}), "a request that was never recorded is failed, not answered");
-    assert_eq!(out["problems"], json!(["no recorded answer for POST /api/items"]));
+    assert_eq!(out["got"].as_array().unwrap().iter().map(|r| r["body"].as_str().unwrap_or("-")).collect::<Vec<_>>(), [r#"["a"]"#, r#"{"id":2}"#, r#"["a","b"]"#, "-", r#"{"id":3}"#, "-"]);
+    assert_eq!((&out["got"][3], &out["got"][5]), (&json!({"abort": "failed"}), &json!({"abort": "failed"})), "a request that was never recorded is failed, not answered");
+    assert_eq!(out["problems"], json!(["GET /api/items was made 3 times; the recording has it 2 time(s)", "no recorded answer for POST /api/items (recorded call 2: body /name: differs from the recording; recorded call 4: body /name: differs from the recording)"]));
     assert_eq!(out["served"], json!([1, 2, 3, 4]));
     assert_eq!(out["got"][0]["headers"], json!({"content-type": "application/json"}), "length and encoding of the original transfer are not replayed");
 }
@@ -331,7 +344,7 @@ fn t10_unavailable_response_body_is_never_replaced_by_an_invented_one() {
     for f in fixtures(&g) {
         assert!(f["response"].is_null() && f["abort"].is_null() && f["unavailable"].as_str().is_some_and(|r| !r.is_empty()), "{f}");
     }
-    assert_eq!(steps(&g)[1..], [format!("await {}", click("Go"))], "nothing waits for an answer that cannot come");
+    assert_eq!(steps(&g)[1..], [format!("{}", click("Go"))], "nothing waits for an answer that cannot come");
     let out = drive(&g, "t10", json!([{"method": "GET", "url": format!("{ORIGIN}/api/case0")}, {"method": "GET", "url": format!("{ORIGIN}/api/old")}]));
     assert_eq!(out["got"], json!([{"abort": "failed"}, {"abort": "failed"}]));
     assert_eq!(out["problems"], json!([format!("GET /api/case0 (record {}): the recorded response is not available: body could not be recorded (timeout)", seqs[0]), format!("GET /api/old (record {redirect}): the recorded response is not available: a redirect answered this call; redirects are not replayed")]));
@@ -369,7 +382,7 @@ fn t12_session_with_no_network_traffic() {
     b.act(ActionKind::Click, "Toggle", None);
     let g = gen(&b.end());
     assert_eq!((g.status, file(&g, "flow.fixtures.json")), (Status::Complete, "[]\n"));
-    assert_eq!(steps(&g)[1..], [format!("await {}", click("Toggle"))]);
+    assert_eq!(steps(&g)[1..], [format!("{}", click("Toggle"))]);
     assert_eq!(drive(&g, "t12", json!([{"method": "GET", "url": format!("{ORIGIN}/api/anything")}]))["got"], json!([{"abort": "failed"}]), "with no fixtures, every API call is refused");
     playwright_accepts(&g, "t12");
 }
@@ -544,4 +557,90 @@ fn large_session_is_generated_quickly() {
     println!("500 actions and 5,000 exchanges: generated {} files, {:.1} MB, in {} ms ({} build)", g.files.len(), bytes as f64 / 1e6, took.as_millis(), if cfg!(debug_assertions) { "debug" } else { "release" });
     assert_eq!((g.status, g.report.generated_actions.len(), g.report.fixtures.len()), (Status::Complete, 500, 5000));
     assert!(took.as_secs() < 5, "{took:?}");
+}
+
+/// Day 4: what makes a replayed call "the recorded one". The ten cases of the brief, through the generated helper.
+#[test]
+fn t16_matching_regressions() {
+    let mut b = B::new();
+    let go = b.act(ActionKind::Click, "Go", None);
+    // The clock, read 1 ms before the request that carries it (records are 100 ms apart in this builder).
+    let now = |b: &B| 1_794_000_000_000u64 + (b.0.len() as u64 + 1) * 100 - 1;
+    let (t1, t2) = (now(&b), now(&b) + 100);
+    b.api("GET", &format!("/api/items?cause=load&_={t1}"), None, "first", by(go));
+    b.api("GET", &format!("/api/items?cause=load&_={t2}"), None, "second", by(go));
+    b.api("GET", "/api/items?cause=add&page=1", None, "p1", by(go));
+    b.api("GET", "/api/items?cause=add&page=2", None, "p2", by(go));
+    let ts = now(&b);
+    b.api("POST", "/api/items?x=1", Some(&format!(r#"{{"name":"a","ts":{ts}}}"#)), "created-a", by(go));
+    b.api("DELETE", "/api/items?x=1", None, "deleted", by(go));
+    let ts = now(&b);
+    b.api("POST", "/api/items?x=1", Some(&format!(r#"{{"name":"b","ts":{ts}}}"#)), "created-b", by(go));
+    b.api("GET", "/api/me?token={{secret:1}}", None, "me", by(go));
+    b.api("GET", "/api/u/{{secret:2}}/x", None, "u2", by(go));
+    b.api("GET", "/api/u/{{secret:3}}/x", None, "u3", by(go));
+    let poll = b.api("GET", "/api/ping", None, "pong", Attribution::Background);
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Complete);
+
+    // The classification and its evidence are in the fixture and in the report; the recorded request is kept whole.
+    let f = fixtures(&g);
+    assert_eq!(f[0]["url"], format!("/api/items?cause=load&_={t1}"));
+    assert_eq!((&f[0]["volatile"][0]["place"], &f[0]["volatile"][0]["name"], &f[0]["volatile"][0]["recorded"]), (&json!("query"), &json!("_"), &json!(t1.to_string())));
+    assert!(f[0]["volatile"][0]["why"].as_str().unwrap().contains("clock"), "{}", f[0]["volatile"]);
+    assert_eq!((&f[2]["volatile"], &f[4]["volatile"][0]["name"], &f[10]["required"], &f[0]["required"]), (&json!([]), &json!("/ts"), &json!(false), &json!(true)));
+    assert_eq!(g.report.volatile_fields.len(), 4);
+    assert!(g.report.fixtures.iter().all(|x| x.required == (x.seq != poll)));
+
+    let r = |method: &str, path: &str, body: Option<&str>| json!({"method": method, "url": format!("{ORIGIN}{path}"), "body": body});
+    let cases = [
+        // 1 different cache-busting timestamps, 5 repeated identical requests in recorded order, then one too many
+        (r("GET", "/api/items?cause=load&_=1999999999999", None), "first"),
+        (r("GET", "/api/items?cause=load&_=1999999999998", None), "second"),
+        (r("GET", "/api/items?cause=load&_=1999999999997", None), "extra"),
+        (r("GET", "/api/items?cause=load&_=soon", None), "unmatched"), // not a clock value
+        // 2 different meaningful query parameters
+        (r("GET", "/api/items?cause=add&page=2", None), "p2"),
+        (r("GET", "/api/items?cause=add&page=3", None), "unmatched"),
+        (r("GET", "/api/items?cause=other&_=1999999999999", None), "unmatched"),
+        // 6 query parameter ordering
+        (r("GET", "/api/items?page=1&cause=add", None), "p1"),
+        // 7 missing, 8 additional query parameters
+        (r("GET", "/api/items?cause=load", None), "unmatched"),
+        (r("GET", "/api/items?cause=add&page=1&debug=1", None), "unmatched"),
+        // 3 different request methods
+        (r("DELETE", "/api/items?x=1", None), "deleted"),
+        (r("PUT", "/api/items?x=1", None), "unmatched"),
+        // 4 different request bodies; the clock field may differ, nothing else may
+        (r("POST", "/api/items?x=1", Some(r#"{"ts":1999999999999,"name":"b"}"#)), "created-b"),
+        (r("POST", "/api/items?x=1", Some(r#"{"name":"a","ts":1999999999999}"#)), "created-a"),
+        (r("POST", "/api/items?x=1", Some(r#"{"name":"c","ts":1999999999999}"#)), "unmatched"),
+        (r("POST", "/api/items?x=1", Some(r#"{"name":"a","ts":"later"}"#)), "unmatched"),
+        (r("POST", "/api/items?x=1", Some(r#"{"name":"a","ts":1999999999999,"admin":true}"#)), "unmatched"),
+        // 9 redacted values: the redacted part may be anything, but it does not swallow another parameter
+        (r("GET", "/api/me?token=whatever-it-is-now", None), "me"),
+        (r("GET", "/api/me?token=a&as=admin", None), "unmatched"),
+        // 10 ambiguous: two different recorded calls fit; neither is served
+        (r("GET", "/api/u/77/x", None), "ambiguous"),
+        // background polling: any number of times, the last answer repeats
+        (r("GET", "/api/ping", None), "pong"), (r("GET", "/api/ping", None), "pong"), (r("GET", "/api/ping", None), "pong"),
+    ];
+    let out = drive(&g, "t16", Value::Array(cases.iter().map(|c| c.0.clone()).collect()));
+    let kinds: Vec<&str> = out["log"].as_array().unwrap().iter().filter(|e| e["t"] == "problem").map(|e| e["kind"].as_str().unwrap()).collect();
+    let mut problems = kinds.iter();
+    for (i, (req, want)) in cases.iter().enumerate() {
+        let got = &out["got"][i];
+        match *want {
+            "unmatched" | "ambiguous" | "extra" => {
+                assert_eq!(got, &json!({"abort": "failed"}), "case {i} {req}: must not be answered");
+                assert_eq!(problems.next(), Some(want), "case {i} {req}");
+            }
+            body => assert_eq!(got["body"], body, "case {i} {req}"),
+        }
+    }
+    assert_eq!(problems.next(), None, "{}", out["problems"]);
+    let text = out["problems"].to_string();
+    assert!(text.contains("fits recorded calls 9, 10, which are different calls") && text.contains("was made 3 times; the recording has it 2 time(s)") && text.contains("query parameter page: recorded 1, got 3"), "{text}");
+    assert!(!text.contains("1999999999997") && !text.contains("whatever"), "values the replayed page made up are not repeated in diagnostics: {text}");
+    assert_eq!(out["served"], json!([1, 2, 3, 4, 5, 6, 7, 8, 11]), "the ambiguous pair was never served");
 }

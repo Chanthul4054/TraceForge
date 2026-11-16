@@ -11,13 +11,13 @@
 //! * **Recorded text reaches code only as a string literal** made by `js` (DESIGN.md 5.7).
 //! * **Same session, same bytes.** No clocks, no random names, no unordered maps.
 //!
-//! What comes out has NOT been run. Whether it passes is for replay verification (Day 4) to say.
+//! What comes out has NOT been run. Whether it passes is for `tf-verify` to say, in a report of its own.
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use tf_model::*;
 use tf_store::Session;
 
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 const ROUTES: &str = include_str!("../assets/traceforge-routes.ts");
 const PLACEHOLDER: &str = "{{secret:";
 
@@ -71,6 +71,8 @@ pub struct FixtureInfo {
     pub attribution: Attribution,
     pub step: Option<usize>,
     pub waited_for: bool,
+    /// False for background polling: replay may make the call any number of times, or not at all.
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -105,6 +107,10 @@ pub struct Report {
     pub unavailable_response_bodies: Vec<Problem>,
     /// Calls whose cause is uncertain. They are answered from the recording but no step waits for them.
     pub attribution_review: Vec<Problem>,
+    /// Request parts replay does not compare by value, each with the evidence that it is the clock.
+    pub volatile_fields: Vec<Problem>,
+    /// The documents the page loaded, in order, as replay must load them again.
+    pub expected_documents: Vec<String>,
     pub warnings: Vec<Problem>,
     pub files: Vec<&'static str>,
 }
@@ -124,6 +130,8 @@ struct Fixture<'a> {
     unavailable: Option<String>,
     attribution: &'a Attribution,
     step: Option<usize>,
+    volatile: Vec<tf_analyze::Volatile>,
+    required: bool,
 }
 #[derive(Serialize)]
 struct Response<'a> {
@@ -148,12 +156,17 @@ pub struct Generation {
 
 pub const REPORT: &str = "traceforge-report.json";
 /// Every file a generation can write, so a caller can remove stale ones.
+/// Written by `tf-verify` beside the project. A new generation removes it: it described other files.
+pub const REPLAY_REPORT: &str = "traceforge-replay.json";
 pub const FILES: [&str; 6] = ["flow.spec.ts", "flow.fixtures.json", "traceforge-routes.ts", "playwright.config.ts", "package.json", REPORT];
 
 /// The one way recorded text becomes source code: a double-quoted JavaScript string literal.
 pub fn js(s: &str) -> String {
     // JSON string syntax is JavaScript string syntax; the two separators are escaped for older parsers.
-    serde_json::to_string(s).unwrap().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+    separators(serde_json::to_string(s).unwrap())
+}
+fn separators(json: String) -> String {
+    json.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
 }
 
 /// `http://host:port/path?q#f` -> (`http://host:port`, `/path?q`).
@@ -262,6 +275,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     // The existing analysis decides what is blocked; the generator adds only what analysis cannot know.
     let step_blockers: BTreeMap<u64, String> = tf_analyze::step_blockers(recs).into_iter().collect();
     let replay_blockers: BTreeMap<u64, String> = tf_analyze::replay_blockers(recs).into_iter().map(|b| (b.seq, b.reason)).collect();
+    let mut volatile = tf_analyze::volatile(recs);
 
     // Pass 1: number the steps. An action and a flagged, unrecorded interaction each take one.
     let mut step_of: BTreeMap<u64, usize> = BTreeMap::new();
@@ -272,7 +286,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     }
 
     // Pass 2: fixtures, in recorded order.
-    let (mut fixtures, mut infos, mut missing, mut unavailable, mut review): (Vec<Fixture>, _, _, _, _) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut fixtures, mut infos, mut missing, mut unavailable, mut review, mut volatile_fields): (Vec<Fixture>, _, _, _, _, _) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut waits: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut other_origins: BTreeMap<String, u64> = BTreeMap::new(); // origin -> first record that used it
     for r in recs {
@@ -280,6 +294,9 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
         if !tf_analyze::is_api(e) {
             if let Some((o, _)) = split_url(&e.url).filter(|(o, _)| *o != origin) {
                 other_origins.entry(o.to_string()).or_insert(r.seq);
+            } else if !matches!(e.method.as_str(), "GET" | "HEAD") {
+                // A form submission, a beacon: only fetch/XHR bodies are recorded, so replay has no answer for it.
+                missing.push(Problem { step: None, seq: r.seq, what: format!("{} {}", e.method, relative(&e.url, &origin)), reason: format!("a {} request that is not a fetch/XHR call; it is not recorded and replay refuses it", e.resource_type) });
             }
             continue;
         }
@@ -314,8 +331,12 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
                 _ => "no action could be named as its cause".to_string(),
             }));
         }
-        infos.push(FixtureInfo { id, seq: r.seq, method: e.method.clone(), url: url.clone(), response: if response.is_some() { "recorded" } else if gone.is_some() { "unavailable" } else { "none" }, attribution: e.attribution.clone(), step, waited_for });
-        fixtures.push(Fixture { id, seq: r.seq, method: &e.method, url, request_headers: &e.req_headers, request_body: &e.req_body, response, abort, unavailable: gone, attribution: &e.attribution, step });
+        let (volatile, required) = (volatile.remove(&r.seq).unwrap_or_default(), e.attribution != Attribution::Background);
+        for v in &volatile {
+            volatile_fields.push(problem(&format!("{} {} (recorded {}) is not compared: {}", v.place, v.name, v.recorded, v.why)));
+        }
+        infos.push(FixtureInfo { id, seq: r.seq, method: e.method.clone(), url: url.clone(), response: if response.is_some() { "recorded" } else if gone.is_some() { "unavailable" } else { "none" }, attribution: e.attribution.clone(), step, waited_for, required });
+        fixtures.push(Fixture { id, seq: r.seq, method: &e.method, url, request_headers: &e.req_headers, request_body: &e.req_body, response, abort, unavailable: gone, attribution: &e.attribution, step, volatile, required });
     }
 
     // Pass 3: the test body, in recorded order.
@@ -368,17 +389,10 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
                     }
                     Ok((l, call, note)) => {
                         let ids = waits.get(&r.seq).cloned().unwrap_or_default();
-                        let act = format!("page.locator({}){call}", js(&l.selector));
-                        body.push(format!("  await test.step({}, async () => {{", js(&format!("{n} {what} {}", l.code))));
-                        if ids.is_empty() {
-                            body.push(format!("    await {act};"));
-                        } else {
-                            body.push("    await Promise.all([".into());
-                            body.extend(ids.iter().map(|id| format!("      tf.served({id}),")));
-                            body.push(format!("      {act},"));
-                            body.push("    ]);".into());
-                        }
-                        body.push("  });".into());
+                        // One line per step: the helper proves the target is the recorded element, acts on that
+                        // same element, then waits (bounded) for the answers the recording attributes to the action.
+                        let target = a.target.as_ref().map_or("null".to_string(), |t| separators(serde_json::to_string(t).unwrap()));
+                        body.push(format!("  await test.step({}, () => tf.step({{ step: {n}, record: {}, waits: {ids:?} }}, page.locator({}), el => el{call}, {target}));", js(&format!("{n} {what} {}", l.code)), r.seq, js(&l.selector)));
                         generated.push(Step { step: n, seq: r.seq, action: what, locator: l.code.clone(), waits_for: ids, note });
                     }
                 }
@@ -427,6 +441,8 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
         missing_fixtures: missing,
         unavailable_response_bodies: unavailable,
         attribution_review: review,
+        volatile_fields,
+        expected_documents: recs.iter().filter_map(|r| match &r.event { Event::Navigation { url } => Some(relative(url, &origin)), _ => None }).collect(),
         warnings,
         files: vec![REPORT],
     };
@@ -442,7 +458,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
             OutputFile { path: "flow.spec.ts", text: spec },
             OutputFile { path: "flow.fixtures.json", text: serde_json::to_string_pretty(&fixtures).unwrap() + "\n" },
             OutputFile { path: "traceforge-routes.ts", text: ROUTES.replace("\r\n", "\n") },
-            OutputFile { path: "playwright.config.ts", text: format!("// Generated by TraceForge. TF_BASE: where the application under test is served (default: where it was recorded).\nexport default {{ testDir: '.', timeout: 30000, retries: 0, use: {{ baseURL: process.env.TF_BASE ?? {}, channel: 'chrome' }} }};\n", js(&origin)) },
+            OutputFile { path: "playwright.config.ts", text: format!("// Generated by TraceForge. TF_BASE: where the application under test is served (default: where it was recorded).\nexport default {{ testDir: '.', timeout: 60000, retries: 0, workers: 1, use: {{ baseURL: process.env.TF_BASE ?? {}, channel: 'chrome', actionTimeout: 10000, navigationTimeout: 15000, serviceWorkers: 'block' }} }};\n", js(&origin)) },
             OutputFile { path: "package.json", text: serde_json::to_string_pretty(&serde_json::json!({ "name": "traceforge-generated", "private": true, "scripts": { "test": "playwright test" }, "devDependencies": { "@playwright/test": version } })).unwrap() + "\n" },
         ];
         report.files = FILES.to_vec();
@@ -452,7 +468,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
 }
 
 fn spec(report: &Report, start_path: &str, body: &[String]) -> String {
-    let mut s = String::from("// Generated by TraceForge from a recorded session. Details: traceforge-report.json\n// This file has NOT been run: whether it passes is unknown until replay verification.\n");
+    let mut s = String::from("// Generated by TraceForge from a recorded session. Details: traceforge-report.json\n// This file has NOT been run by generating it: `traceforge verify` runs it and writes traceforge-replay.json.\n");
     s += "import { test, expect } from '@playwright/test';\nimport { readFileSync } from 'fs';\nimport { join } from 'path';\nimport { install } from './traceforge-routes';\n\n";
     s += &format!("export const traceforge = {{ session: {}, trust: {}, coverage: {}, replayVerified: false }};\n", js(&report.session.id), js(report.session.trust), js(report.coverage));
     s += "const fixtures = JSON.parse(readFileSync(join(__dirname, 'flow.fixtures.json'), 'utf8'));\n";
@@ -464,7 +480,7 @@ fn spec(report: &Report, start_path: &str, body: &[String]) -> String {
         s += line;
         s.push('\n');
     }
-    s += "  expect(tf.problems).toEqual([]);\n});\n";
+    s += "  await tf.finish();\n  expect(tf.problems).toEqual([]);\n});\n";
     s
 }
 
