@@ -122,3 +122,35 @@ fn recorder_killed_then_next_start_removes_its_profile() {
     assert!(!dead_profile.exists());
     assert!(live.profile_dir().exists(), "the running recorder's profile must be untouched");
 }
+
+/// The recorder's throwaway profile has no password manager (after a sign-in, Chrome's offer to save the
+/// password, or its warning about a breached one, takes every input away from the page being recorded).
+/// The setting is a file inside that profile and nowhere else, Chrome accepts it and keeps it, and nothing
+/// that protects the user is switched off with it.
+#[test]
+fn the_throwaway_profile_has_no_password_manager_and_nothing_else_is_changed() {
+    let root = root("prefs");
+    let mut b = Browser::launch(&chrome_path().unwrap(), true, &root).unwrap();
+    let profile = b.profile_dir().to_path_buf();
+    assert!(profile.starts_with(&root), "the profile is the recorder's own directory: {}", profile.display());
+    let prefs = profile.join("Default").join("Preferences");
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
+    assert_eq!(written, serde_json::json!({"credentials_enable_service": false, "profile": {"password_manager_enabled": false, "password_manager_leak_detection": false}}), "exactly these three settings");
+
+    call(&mut b, r#"{"id":1,"method":"Browser.getVersion"}"#, Duration::from_secs(15)).expect("no CDP reply over the pipe");
+    // Its command line names that directory as its profile: the user's own Chrome profile is not involved.
+    let cmd = Command::new("powershell").args(["-NoProfile", "-Command", &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={}').CommandLine", b.pid())]).output().unwrap();
+    let cmd = String::from_utf8_lossy(&cmd.stdout).into_owned();
+    assert!(cmd.contains(&format!("--user-data-dir={}", profile.display())), "{cmd}");
+    // A clean exit makes Chrome write its settings back: it kept ours and did not turn off its protections.
+    call(&mut b, r#"{"id":2,"method":"Browser.close"}"#, Duration::from_secs(5));
+    assert!(b.wait_or_kill(Duration::from_secs(10)));
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
+    assert_eq!((&kept["credentials_enable_service"], &kept["profile"]["password_manager_enabled"], &kept["profile"]["password_manager_leak_detection"]), (&serde_json::json!(false), &serde_json::json!(false), &serde_json::json!(false)), "Chrome kept the settings");
+    assert_ne!(kept["safebrowsing"]["enabled"], serde_json::json!(false), "Safe Browsing is not switched off");
+    for flag in ["--disable-web-security", "--no-sandbox", "--ignore-certificate-errors", "--allow-running-insecure-content", "--disable-site-isolation"] {
+        assert!(!cmd.contains(flag), "{flag} must not be passed: {cmd}");
+    }
+    drop(b);
+    assert!(!profile.exists());
+}

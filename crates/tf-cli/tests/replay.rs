@@ -723,11 +723,13 @@ async fn independent_reference_application() {
 
     // ── Record: a person signing in, moving between pages, adding a bank account, reading lists, dismissing a notification ──
     let has = |sel: &str| format!("!!document.querySelector('{sel}')");
+    let diag = std::env::var_os("TF_DIAG").is_some(); // see diag.js
     let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
         let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
         // A desktop-sized window, the size the replay will have: below it the app folds its side menu away.
         p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
         p.wait_for(&has("#username")).await;
+        if diag { p.eval(include_str!("diag.js")).await; }
         p.settle().await;
         person_types(&p, "#username", "Heath93").await;
         person_types(&p, "#password", "s3cret").await;
@@ -756,6 +758,8 @@ async fn independent_reference_application() {
         person_clicks(&p, "[data-test^=notification-mark-read]").await;
         p.wait_for(&format!("document.querySelectorAll('[data-test^=notification-list-item]').length === {}", before - 1)).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
+        if diag { println!("=== diagnosis ===
+{}", serde_json::to_string_pretty(&p.eval("window.__diag").await).unwrap()); }
     })
     .await
     .unwrap();
@@ -768,11 +772,11 @@ async fn independent_reference_application() {
     let actions: Vec<&Action> = session.records.iter().filter_map(|r| match &r.event { Event::Action(a) => Some(a), _ => None }).collect();
     println!("=== recording {} ===\n{} records, {} actions, the API served {recorded_api_calls} requests, the file server saw {recorded_unexpected} request(s) that were not files or pages {}", session.id, session.records.len(), actions.len(), frontend_hits()["last"]);
     for a in &actions {
-        println!("  {:?} {:<40} {:?}", a.action, a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution);
+        println!("  {} {:?} {:<40} {:?} | ahead: {}", a.id, a.action, a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution, a.ahead);
     }
     for r in &session.records {
         match &r.event {
-            Event::Exchange(e) if tf_analyze::is_api(e) || e.method != "GET" => println!("  {:<7} {:<8} {} {:?} {:?} {:?}", e.method, e.resource_type, e.url, e.status, e.body, e.attribution),
+            Event::Exchange(e) if tf_analyze::is_api(e) || e.method != "GET" => println!("  {:<7} {:<8} {} {:?} {:?} issued during the dispatch of action {:?} | {:?}", e.method, e.resource_type, e.url, e.status, e.body, e.issued_by, e.attribution),
             Event::Warning { code, detail } => println!("  warning {code:?}: {detail}"),
             Event::Navigation { url } => println!("  document {url}"),
             _ => {}

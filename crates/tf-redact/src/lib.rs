@@ -70,6 +70,21 @@ fn looks_opaque(t: &str) -> bool {
     t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') || entropy(t) >= OPAQUE_MIN_ENTROPY
 }
 
+/// The part of a candidate that could be a random value: without the readable words in front of it.
+/// `notification-mark-read-8NnQy36xaMtB` is a label and a 12-character record id, and a 12-character id is
+/// below the threshold wherever else it appears (the same id stands unredacted in its URL). Only lowercase
+/// words at the front are set aside, and none at all if they name something sensitive (`api-key-...`).
+fn unlabelled<'a>(t: &'a str, key_re: &Regex) -> &'a str {
+    let mut rest = t;
+    while let Some(i) = rest.find(['-', '_']) {
+        if i == 0 || !rest[..i].bytes().all(|b| b.is_ascii_lowercase()) {
+            break;
+        }
+        rest = &rest[i + 1..];
+    }
+    if key_re.is_match(&t[..t.len() - rest.len()]) { t } else { rest }
+}
+
 pub struct Redactor {
     ids: HashMap<String, usize>,
     known: Vec<(String, String)>, // (literal to hunt, placeholder)
@@ -232,7 +247,7 @@ impl Redactor {
         // A value recognised by its look alone was recognised the same way wherever it appeared before:
         // it does not, by itself, call for rewriting what is already on disk.
         let backlog = self.backlog;
-        let out = opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(&c[0]) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned();
+        let out = opaque_re.replace_all(&out, |c: &Captures| if looks_opaque(unlabelled(&c[0], &key_re)) { self.ph(&c[0]) } else { c[0].to_string() }).into_owned();
         self.backlog = backlog;
         out
     }
@@ -529,6 +544,47 @@ mod tests {
     #[test] fn opaque_hex_and_uuid() {
         let mut r = Redactor::new();
         for t in ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60"] { let o = r.text(&format!("id {t} end")); assert!(!o.contains(t), "{o}"); }
+    }
+    /// A readable label joined to a short generated id is an identifier of the page, not a credential
+    /// (found on cypress-realworld-app: `data-test="notification-mark-read-8NnQy36xaMtB"`).
+    #[test] fn labelled_short_ids_are_not_secrets_and_labelled_secrets_still_are() {
+        let loc = |text: &str| Locator { kind: LocatorKind::Preferred, selector: format!("[data-test=\"{text}\"]"), code: format!("locator('[data-test=\"{text}\"]')"), matches: 1, hits_target: true };
+        let verified = Resolution::Verified { when: ResolvedWhen::BeforeAction, resolve_ms: 1.0, queued_ms: 0.0 };
+        for id in ["notification-mark-read-8NnQy36xaMtB", "notification-mark-read-mq-7Xnl-74JR", "bankaccount-list-item-jwWXygo22", "transaction_item_183VHWyuQMS", "user-settings-form-step2-field"] {
+            let mut r = Redactor::new();
+            let mut a = Action { id: 1, locators: vec![loc(id)], resolution: verified.clone(), ..Default::default() };
+            r.action(&mut a);
+            assert_eq!((&a.locators[0], &a.resolution, r.secrets_seen()), (&loc(id), &verified, 0), "{id}");
+            // The same id is kept where it stands alone, so the locator and the request agree.
+            let url = format!("http://a.test/notifications/{}", id.rsplit('-').next().unwrap());
+            assert_eq!(r.url(&url), url);
+        }
+        // Still secrets: a long random part behind the words, words that name a secret, no words at all, known shapes.
+        for secret in ["session-8NnQy36xaMtB8NnQy36xaMtB", "prod-key-3f2a9c1e7b4d4e8a9c2f1a5b7d3e9f60", "api-key-8NnQy36xaMtB1234", "auth_token_8NnQy36xaMtB1234", "user-secret-8NnQy36xaMtB1234", S,
+                       "8NnQy36xaMtB-W0NefbvUhE5h", "3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60", "ghp_0123456789abcdefghijABCDEFGHIJ", "sk_live_abcdefgh12345678"] {
+            let mut r = Redactor::new();
+            let mut a = Action { id: 1, locators: vec![loc(secret)], resolution: verified.clone(), ..Default::default() };
+            r.action(&mut a);
+            assert!(!serde_json::to_string(&a).unwrap().contains(secret) && matches!(a.resolution, Resolution::Unresolved { .. }), "{secret}");
+            assert!(!r.text(&format!("value {secret} here")).contains(secret), "{secret}");
+        }
+    }
+    /// KNOWN GAP, unchanged in kind: a random part under 20 characters is not recognised by its look. Behind
+    /// neutral words it used to be caught by the accident of the words making it long enough; alone it never was.
+    #[test] fn gap_a_short_random_value_is_not_recognised_with_or_without_neutral_words_in_front() {
+        let mut r = Redactor::new();
+        for t in ["8NnQy36xaMtB1234", "myapp-live-8NnQy36xaMtB1234"] { assert!(r.text(&format!("v {t} end")).contains(t), "{t}"); }
+    }
+    /// Setting words aside must not open a hole for random tokens that happen to begin with lowercase letters and a dash.
+    #[test] fn random_base64url_tokens_leak_no_more_than_the_ones_without_a_digit() {
+        const B64URL: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+        for (len, limit) in [(24, 2.5), (32, 0.6), (43, 0.2)] {
+            let t = tokens(B64URL, len, 5000, false);
+            let no_digit = t.iter().filter(|t| !t.bytes().any(|b| b.is_ascii_digit())).count();
+            let rate = 100.0 * leaked(&t) as f64 / t.len() as f64;
+            println!("unlabelled random base64url tokens of {len} not redacted: {rate:.2}% ({:.2}% have no digit)", 100.0 * no_digit as f64 / t.len() as f64);
+            assert!(rate < limit, "{len}: {rate}");
+        }
     }
     /// Deterministic pseudo-random tokens, so the measured leak rates are reproducible.
     fn tokens(alphabet: &[u8], len: usize, n: usize, uuid: bool) -> Vec<String> {
