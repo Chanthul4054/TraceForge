@@ -1,12 +1,12 @@
 # TraceForge — Day 5 Report
 
-Date: 2026-11-16. Scope: cross-application validation, replay request policy, SQLite storage, A13.
+Date: 2026-11-16, continued 2026-11-17. Scope: cross-application validation, replay request policy, SQLite storage, A13.
 
 **Day 5 is not complete.** Two of its five phases are done, one is done with an open question, and two did not reach their goal:
 
 | Phase | State |
 |---|---|
-| 1. Second reference application | **Not done.** The application is chosen, cloned and installed. Building and running it was refused by the session's permission system. No recording was made |
+| 1. Second reference application | **Built, run, recorded, diagnosed. Not validated.** With the committed code 4 of 13 recorded actions get a verified locator and the replay is `incomplete`. The cause is established and a fix is proposed below; it changes when locator checks run, so it **waits for your approval** (architecture review, 2026-11-17) |
 | 2. Replay request policy | Done. 19 ways out tested in a real browser; 0 API requests reached a server. **One unexplained failure of the isolation check, once in 14 runs** (below) |
 | 3. SQLite storage | Done. Same contract, 9 more tests. Not wired into the CLI |
 | 4. A13 | **Still OPEN. Failed 5 of 5 today.** The Day 1 baseline commit fails the same way on the machine as it is now |
@@ -21,31 +21,127 @@ Product decision recorded (user, 2026-11-16): the user supplies the frontend bui
 | `d92fbff` | Replay request policy and its tests |
 | `154014a` | SQLite backend, shared finalisation and recovery, copy between backends |
 | (this report) | Counters that say what hit them, teardown test, DAY5.md, DESIGN.md rev 8, ledger |
+| `20d78d1` | Reference app run (ignored test), recorder profile without password prompts, file server for a supplied build |
+| `80cf265` | Diagnosis script, labelled short ids are not secrets, profile regression test |
+| `ebd78c7` | `Access-Control-Allow-Credentials` is not redacted |
 
-## Phase 1: second reference application — blocked
+## Phase 1: second reference application
 
-**Chosen:** `cypress-io/cypress-realworld-app` at commit `0729f68`. It was not written for TraceForge and fits every point of the brief:
+*(Rewritten 2026-11-17. The earlier text said "blocked"; the build and run were authorised on 2026-11-16.)*
 
-- React single-page app with client-side routing, several pages.
-- Session login (cookies), sign-up, forms with validation.
-- Express API with about ten route groups, on its own port (3001), data in a JSON file. No database server.
-- Lists that load and change, notifications, modal dialogs.
-- Supports Node 24, which this machine has.
+**Application:** `cypress-io/cypress-realworld-app` at commit `0729f68`, in `reference/rwa` (git-ignored). React, Material UI, Formik, client-side routing. Frontend build served on port 3000 by `spikes/static.js`; Express API on port 3001, another origin, with cookies and CORS. The API needed the app's own mock-config step (`copy:mock:awsexports`) before it started. Nothing in the app was changed.
 
-**Done:** cloned into `reference/rwa` (git-ignored), dependencies installed with install scripts disabled (290 s, 960 packages), its one dependency patch applied.
+**Workflow recorded (real input events, 13 actions):** type user name, type password, sign in; open bank accounts; open the new-account form; type bank name, routing number, account number; save; go home; open the personal tab; open notifications; dismiss one notification. 13 API requests during recording.
 
-**Blocked:** `vite build` was refused twice by the session's permission classifier ("Unauthorized Access"). I did not look for a way round it. Nothing was built, started or recorded.
+**State with the committed code: not validated.** 4 of 13 actions get a verified locator, so 9 steps are not generated and the replay is `incomplete`. Isolation held in every run.
 
-**What it needs from you:** permission to run, inside `reference/rwa`: the frontend build, the API server (`ts-node backend/app.ts` on port 3001) and a static server for the build on port 3000. Or run them yourself and tell me the ports.
+### Diagnosis: what happens to each action's target
 
-**What I expect to learn, and have not:** this app differs from the spike app in ways that matter to TraceForge and are untested:
+Method: `TF_DIAG=1` on the reference run loads `crates/tf-cli/tests/diag.js` into the page's own world, apart from the recorder. It gives every node a number and writes down, around each action, whether the target is still the same node, whether it is still in the page, whether another node answers to the same `data-test` or `id`, and every page change in between, placed relative to the target. Four diagnostic runs, same picture each time.
 
-- The API is on another origin than the page. Fixtures then hold full URLs. Preflight (OPTIONS) requests under interception are unverified.
-- Client-side routing: the recorder records document loads only. Route changes made with the history API are not recorded and not checked.
-- Component-library markup (generated class names, portals for dialogs).
-- Framework re-rendering between the locator check and the action.
+**Proven for all 13 actions:**
 
-**Smallest alternative if it cannot be run here:** none that is honest. A second app written by me is not independent evidence.
+- The locator check ahead of the action ran and succeeded every time. The recorder's own note on each failed action is "checked ahead, but the page changed since".
+- At the moment of the action the target was the same node as when it was checked, in the page, and the only node with its `data-test` or `id`. React replaced no target before its action.
+
+**Root cause 1: a page change that cannot affect the check throws the check away.** Material UI draws its press effect by inserting a `<span>` into the pressed element at mouse-down and changing that span's class at mouse-up. Mouse-up and click are dispatched back to back; no task of the recorder's can run between them. The recorder's rule is that any change anywhere in the page voids every check. So the check made while the pointer rested is void when the click arrives.
+
+**Root cause 2: after the action it is too late.** The fallback checks the target in a task after the action. On this app the action's own effect has changed the page by then, in the same task as the click (React renders synchronously in the handler). The recorder's task also ran late: 10 to 40 ms after the action, after the sign-in response had been handled.
+
+| # | Action | Check ahead lost to | After the action |
+|---|---|---|---|
+| 1 | fill user name | not lost | (verified before) |
+| 2 | fill password | press effect of the Sign In button (the field's change event fires at that press); a style rule added | target removed (sign-in left the page) or page changed |
+| 3 | click Sign In | its own press effect | target removed before the recorder's task ran |
+| 4 | click bank accounts link | its own press effect | target untouched; the page content next to it was replaced |
+| 5 | click new account | its own press effect | target removed inside its own click handlers |
+| 6, 7 | fill bank name, routing number | not lost (next press was on a plain field) | (verified before) |
+| 8 | fill account number | press effect of the Save button | target removed |
+| 9 | click Save | its own press effect | target removed |
+| 10 | click home link | its own press effect | target untouched; content replaced |
+| 11 | click personal tab | its own press effect | target's own attributes changed (`class`, `tabindex`, `aria-selected`) |
+| 12 | click notifications | its own press effect | target untouched; content replaced |
+| 13 | click dismiss | its own press effect | nothing changed before the recorder's task: verified after the action |
+
+Counted by cause: root cause 1 hit 10 of 13 actions (all 8 clicks, 2 fills). Of those 10, the after-the-action check could rescue 1.
+
+**Ruled out by the evidence:** React replacing the target; dialog portals; generated class names (no locator used one); missing pointer or focus signal; gaps in what the observer sees.
+
+**One oddity, harmless here:** Material UI icons carry `data-testid` (`NotificationsIcon`), which the recorder treats as actionable. The engine still resolved the click to the link around the icon.
+
+### Fixed (small, separate from the locator question)
+
+1. **A label joined to a short id was treated as a secret** (`80cf265`). `notification-mark-read-8NnQy36xaMtB` is 35 characters with letters and digits, so the look-alone rule redacted it and blocked action 13. It is a record id of the app: the same 12 characters stand unredacted in the request URL `/notifications/8NnQy36xaMtB`, because 12 is under the 20-character threshold. Rule now: lowercase words at the front of a candidate are set aside before it is judged, unless they name something sensitive (`api-key-`, `auth_token_`, ...). Tests: five harmless ids stay; ten secrets are still redacted, including a long random part behind words, sensitive words, a UUID, vendor tokens. Measured cost: random base64url tokens of 24 characters, 1.54% not redacted against 1.28% that have no digit (the known gap); 32 and 43 characters, no difference. **Narrowed, stated as a test:** a random part under 20 characters behind neutral words (`myapp-live-` + 16 characters) is no longer caught; alone it never was.
+2. **`Access-Control-Allow-Credentials: true` was redacted** (`ebd78c7`), because the header's name contains "credential". The recorded response then carried `{{secret:1}}` in that header, the browser refused it at replay, and the page never saw its sign-in answer. This is the one cross-origin defect found. The header is now judged by its value like any other text.
+3. **Recorder profile, reviewed** (`80cf265`). The password-manager setting is one file in the recorder's own throwaway profile, written before Chrome starts. Test `the_throwaway_profile_has_no_password_manager_and_nothing_else_is_changed`: the file holds exactly three settings; Chrome's command line names that directory as its profile; Chrome keeps the settings; Safe Browsing is not switched off; no flag that weakens web security, the sandbox, certificates or site isolation is passed. One thing to know: Chrome's breached-password warning is one of the three, off inside that profile only.
+
+### Sign-in request: ambiguous, and it stays ambiguous
+
+Proven: the two form submissions (sign-in, save account) are the two requests without dispatch evidence. The page stops its `submit` event before it returns to `window` (Formik does this), so the recorder never sees that dispatch end, and by its own rule drops evidence from a dispatch that did not end cleanly. The sign-in request is issued about 20 ms after the submit event, from promise continuations. Timing then leaves three candidates (two fills and the click), and the recorder says so.
+
+Not changed. No evidence available today excludes the other two actions without a clock. An end-of-dispatch signal that does not depend on the event returning to `window` would be needed; I know of none that is sound. Effect on replay: the step does not wait for that response by name; the next step waits for its element. The replay under the experiment below passed that way.
+
+### Window size
+
+Not recorded. The recorder's headless window is smaller than Playwright's default 1280 by 720, and below that width this app folds its side menu away, so a recording and its replay see different pages. The reference run sets 1280 by 720 by hand. Recording the size and writing it into the generated config is a small model change, kept apart from the locator question and not done.
+
+### Experiment (not committed): re-confirm on change
+
+To measure the proposal below before asking for it, I applied it to a working copy, ran the reference flow three times and reverted. The change is saved outside the repository; the tree holds none of it.
+
+What it does: when the page changes, the two elements the next action is likely to land on (under the pointer, in focus) are checked again at once with the selectors already generated for them. Same engine, same rule (exactly one match, and it is the target). An entry that still holds stays; all others are dropped as today.
+
+| Run (session) | Verified locators | Generated | Fixtures served | Failed or unmatched | Connections to 3001 | Non-file requests to the frontend server | Status |
+|---|---|---|---|---|---|---|---|
+| `1794886044873-32004` | 13 of 13 | 13 | 12 of 12 | 0 | 0 | 0 | `passed` |
+| `1794886095945-33492` | 13 of 13 | 13 | 12 of 12 | 0 | 0 | 0 | `passed` |
+| `1794886137331-34708` | 13 of 13 | 13 | 12 of 12 | 0 | 0 | 0 | `passed` |
+
+Cost measured in the page: 57 page-change batches per run, 63 or 64 re-checks, 43 ms in total over a 17-second session, **largest single batch 2.2 to 2.3 ms** (one or two batches per run above 2 ms). Every re-check held (0 dropped).
+
+**This is evidence for a proposal, not validation.** The committed code gives:
+
+| Run (session) | Verified locators | Generated | Fixtures served | Failed or unmatched | Connections to 3001 | Non-file requests to the frontend server | Status |
+|---|---|---|---|---|---|---|---|
+| `1794884690998-14964` (before the id fix) | 3 of 13 | 3 | 0 | 12 | 0 | 0 | `incomplete` |
+| `1794885260148-2616`, `1794885343497-15640`, `1794885433521-12092` (diagnostic) | 4 of 13 | 4 | 0 | 12 | 0 | 0 | `incomplete` |
+| `1794886184359-35368` (final, no diagnostics) | 4 of 13 | 4 | 0 | 12 | 0 | 0 | `incomplete` |
+
+What the three passing experimental replays did exercise, with the API stopped: fixtures matched by full URL on the other origin; credentialed cross-origin requests answered from the recording (preflights never reach the helper; Playwright answers them when it fulfils the request); client-side route changes; lists re-rendered from recorded data; 13 of 13 targets proven to be the recorded element. Avatars from `api.dicebear.com` were blocked, as designed.
+
+## Architecture review: locator verification on React applications (2026-11-17)
+
+Implementation is stopped here. The points below are for your decision.
+
+**1. Root causes (proven).** As above: (1) any page change voids every check, and Material UI changes the pressed element between press and click; (2) the check after the action sees the page after the action's own effect. Neither is about identifying the wrong element: in all 13 cases the element was right and uniquely identifiable at the moment of the action.
+
+**2. Evidence.** Four diagnostic runs and five plain runs on the reference application, tables above. Reproduce: `TF_DIAG=1 cargo test -p tf-cli --test replay independent_reference -- --ignored --nocapture`.
+
+**3. Why tuning is not enough (proven).** The rest time, the quiet time and the retry count all schedule tasks. No task runs between mouse-up and click, or between mouse-down and the blur that reports a fill. A fix must either check again inside that window, or decide that a change does not matter.
+
+**4. Proposal: re-confirm on change.** Keep everything. Add one step: when the observer reports a change, re-check the pointer's and the focus's element at once, with their already generated selectors, by engine query. Keep the entry only if the query returns exactly that element. The rule in A30 is unchanged word for word: a locator is verified only if the page did not change between the check and the action. The check is simply repeated right after each change.
+
+**5. Comparison.**
+
+| | Today | Re-confirm on change (proposed) | Check inside the click handler | Decide which changes matter |
+|---|---|---|---|---|
+| What makes a locator verified | engine check, no change since | the same | the same, at the action itself | engine check, no *relevant* change since |
+| New reasoning about safety | — | none | none | a proof per selector kind; easy to get wrong |
+| Engine work in the recorder's event handlers (A29) | none | none | yes; conflicts with the Day 2 decision | none |
+| Engine work on the page's thread outside the recorder's tasks | none | yes: a query in the observer's callback, per change batch | yes | none |
+| Reference app | 4 of 13 | 13 of 13 (measured) | not measured | at most 11 of 13 (the two fills use role selectors) |
+
+**6. Expected improvement and possible regressions.** Measured improvement: 4 to 13 of 13 on this app. Hypothesis: similar on other apps that redraw on press or on every keystroke. Regressions to expect: (a) page-thread time per change batch. Measured 2.3 ms at worst on this small app; **not measured on the 300-row and 3,000-row pages**, where a role query will cost more. The observer callback runs inside the page's own event handling, so this is the same kind of cost the Day 2 decision moved out of the handlers, though smaller (a query, not a generation). (b) The experiment also walked the page for shadow roots on every batch; that walk needs a cheaper form. (c) A13 cannot be checked on this machine as it is.
+
+**7. Compatibility.** No change to the session format, the model, stored sessions or generated tests. Results still say `before_action`.
+
+**8. Migration.** None.
+
+**9. Tests needed before it is called safe.** A fixture page that behaves like Material UI (child inserted on press, class changed on release, page redrawn in the click handler): verified. Adversarial pages, each must stay unresolved: a second element matching the selector appears between check and action; the target's name or attribute changes so the selector no longer finds it; the target is replaced by a look-alike node; a change inside a shadow root; a style rule that hides or shows a match. All existing locator, mutation and resolver tests unchanged. Cost per batch on 50, 300 and 3,000 rows, with a limit agreed first. Three reference runs, then replay.
+
+**10. Stages.** (1) Cost measurement only, behind a test switch, on the look-alike-row pages; agree a per-batch limit. (2) Re-confirm for structure-only selectors (CSS, the cheap kind): covers the 8 clicks here. (3) Role and text selectors if stage 1's numbers allow, else skip a re-check whose last cost was over the limit and leave the action unresolved: covers the 2 fills. (4) Adversarial tests. (5) Reference app three times, cross-origin replay declared validated or not. Separate small items: window size in the recording; an honest end-of-dispatch for stopped `submit` events.
+
+**Decision needed:** approve re-confirm on change (all stages, or stages 1 and 2 first), choose another column of the table, or accept 4 of 13 on Material UI apps as a stated limitation.
 
 ## Phase 2: what can leave a replay
 
@@ -187,10 +283,14 @@ New tests: 9 in `tf-store` (1 more ignored: the cost measurement), 1 in `tf-code
 
 Existing expectations changed: none. The Day 4 replay tests pass with the stricter policy as they were written, apart from added diagnostic text in three assertion messages.
 
+### Suite on 2026-11-17 (after `80cf265`)
+
+`cargo test --workspace --no-fail-fast`: **200 passed, 1 failed, 9 ignored.** The failure is the same timing test (6.2 to 7.5 s against 5 s; 6.2 s with and without today's change). The isolation check passed. New: 3 tests in `tf-redact` (a 4th, the CORS flag, was added after this run and passes alone), 1 in `tf-capture`. Existing expectations changed: none. The suite was not rerun after `ebd78c7` (a one-line header rule).
+
 ## Known limitations
 
 1. Everything in DAY4.md still holds, except its limitation 2 (non-fetch API GETs), which is now narrowed to the gap described under Phase 2.
-2. No evidence beyond the spike app.
+2. Second application: recorded and diagnosed, **not validated**. 4 of 13 actions verified with the committed code; the fix waits for approval (architecture review above).
 3. The isolation check failed once without explanation.
 4. SQLite is not used by the CLI and is slower than files.
 5. A13 open; the machine's state today makes timing results unusable.
@@ -198,7 +298,7 @@ Existing expectations changed: none. The Day 4 replay tests pass with the strict
 
 ## Needed from you
 
-1. Permission to build and run the reference application, or run it yourself (Phase 1).
+1. A decision on the architecture review (Phase 1): re-confirm on change, another option, or the limitation.
 2. A13 needs the machine back in its Day 1 state. A reboot is the first thing I would try.
 3. How a session in a database is named on the command line, before the CLI switches.
 
