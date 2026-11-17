@@ -143,6 +143,21 @@ Implementation is stopped here. The points below are for your decision.
 
 **Decision needed:** approve re-confirm on change (all stages, or stages 1 and 2 first), choose another column of the table, or accept 4 of 13 on Material UI apps as a stated limitation.
 
+**Decision (2026-11-17):** stage 1 approved. Stage 2 only if the measurements meet a budget documented beforehand; if not, stop and report. Then: full workspace suite, the reference flow three times, backend isolation evidence and updated cost figures before anything further. A targeted change to the existing design, not a redesign.
+
+## Stage 1: budget for re-confirm on change (written before measuring)
+
+**What is measured.** One *batch* is one call of the recorder's MutationObserver callback in which at least one element under the pointer or in focus had a check ahead to protect. Its cost is everything re-confirm adds to that call on the page's thread: watching the shadow roots that arrived with the change, the engine queries, and the bookkeeping. Timed in the page with `performance.now()`, every batch kept.
+
+**Budget for stage 2.** Every batch under **2 ms**, the maximum over all batches, not a median. Same figure and same rule as A29 for the recorder's own handlers, because this work runs on the same thread at nearly the same moment (inside the page's own event handling, at its next microtask checkpoint). Required on the pages of 50, 300 and 3,000 look-alike rows, for the selector kind stage 2 re-checks (structure-only: no `internal:` engine), in three situations:
+
+1. a row's button under the pointer gets a child inserted, its class changed, the child removed (what Material UI does on press and release), twenty times over, so one check is re-confirmed again and again against every look-alike row;
+2. a button outside the table rests under the pointer while the whole table is drawn again (the most nodes a batch can bring, all walked for shadow roots).
+
+If any batch in situation 1 or 2 is at or over 2 ms, the budget is not met and stage 2 is not implemented.
+
+**Measured but not budgeted (stage 3 information).** Role and text selectors (`getByRole(... { name })`), re-checked on the same pages in a mode that records the cost and changes no outcome.
+
 ## Phase 2: what can leave a replay
 
 Audit of Day 4's helper, then the change.
