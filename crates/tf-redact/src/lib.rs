@@ -276,6 +276,9 @@ impl Redactor {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
+            // A CORS flag, not a credential: its value is `true`. Redacted, a recorded cross-origin response is
+            // refused by the browser at replay and the page never sees it (found on cypress-realworld-app).
+            "access-control-allow-credentials" => self.text(value),
             _ if self.key_re.is_match(&n) => self.ph(value),
             _ => self.text(value),
         }
@@ -416,6 +419,13 @@ mod tests {
     #[test] fn basic_header() { let mut r = Redactor::new(); clean(&r.header("authorization", &format!("Basic {}", b64(&format!("user:{S}"))))); }
     #[test] fn cookie_multi() { let mut r = Redactor::new(); let o = r.header("Cookie", &format!("theme=dark; sid={S}; x=1")); clean(&o); assert!(o.contains("sid={{secret:")); }
     #[test] fn set_cookie_multi_line() { let mut r = Redactor::new(); let o = r.header("Set-Cookie", &format!("a=1; Path=/\nsid={S}; HttpOnly; Path=/")); clean(&o); assert!(o.contains("HttpOnly")); }
+    #[test] fn cors_credentials_flag_is_kept_and_credential_headers_are_not() {
+        let mut r = Redactor::new();
+        assert_eq!((r.header("Access-Control-Allow-Credentials", "true"), r.secrets_seen()), ("true".to_string(), 0));
+        clean(&r.header("Access-Control-Allow-Credentials", S)); // whatever else stands there is still judged by its look
+        clean(&r.header("X-Credential", S));
+        assert!(r.header("X-User-Credentials", "true").starts_with("{{secret:"));
+    }
     #[test] fn custom_key_header() { let mut r = Redactor::new(); clean(&r.header("X-Api-Key", S)); clean(&r.header("x-csrf-token", S)); clean(&r.header("X-Auth-Token", S)); }
     #[test] fn query_params_any_case() { let mut r = Redactor::new(); clean(&r.url(&format!("https://a.test/x?id=4&Access_Token={S}&q=1"))); clean(&r.url(&format!("https://a.test/x?apiKey={}", pct(S)))); }
     #[test] fn query_param_special_chars() { let mut r = Redactor::new(); let s = "p@ss w0rd!#long"; let o = r.url(&format!("https://a.test/?password={}&z=1", pct(s))); assert!(!o.contains(&pct(s)) && o.contains("z=1"), "{o}"); }
