@@ -6,7 +6,7 @@ Date: 2026-11-16, continued 2026-11-17. Scope: cross-application validation, rep
 
 | Phase | State |
 |---|---|
-| 1. Second reference application | **Built, run, recorded, diagnosed. Not validated.** With the committed code 4 of 13 recorded actions get a verified locator and the replay is `incomplete`. The cause is established and a fix is proposed below; it changes when locator checks run, so it **waits for your approval** (architecture review, 2026-11-17) |
+| 1. Second reference application | **Built, run, recorded, diagnosed. Not validated.** With the committed code 4 of 13 recorded actions get a verified locator and the replay is `incomplete`. The cause is established and a fix was proposed (architecture review, 2026-11-17). Stage 1 of it was approved and measured: **the cost budget was not met on 300 and 3,000 rows, so stage 2 was not implemented** and the fix stays off. A further decision is needed |
 | 2. Replay request policy | Done. 19 ways out tested in a real browser; 0 API requests reached a server. **One unexplained failure of the isolation check, once in 14 runs** (below) |
 | 3. SQLite storage | Done. Same contract, 9 more tests. Not wired into the CLI |
 | 4. A13 | **Still OPEN. Failed 5 of 5 today.** The Day 1 baseline commit fails the same way on the machine as it is now |
@@ -24,6 +24,9 @@ Product decision recorded (user, 2026-11-16): the user supplies the frontend bui
 | `20d78d1` | Reference app run (ignored test), recorder profile without password prompts, file server for a supplied build |
 | `80cf265` | Diagnosis script, labelled short ids are not secrets, profile regression test |
 | `ebd78c7` | `Access-Control-Allow-Credentials` is not redacted |
+| `74dc6c6` | Continuation report, architecture review |
+| `fa73efd` | Stage 1 budget, committed before any measurement |
+| (this commit) | Re-confirm behind a test switch, default off; stage 1 measurements; results |
 
 ## Phase 1: second reference application
 
@@ -157,6 +160,40 @@ Implementation is stopped here. The points below are for your decision.
 If any batch in situation 1 or 2 is at or over 2 ms, the budget is not met and stage 2 is not implemented.
 
 **Measured but not budgeted (stage 3 information).** Role and text selectors (`getByRole(... { name })`), re-checked on the same pages in a mode that records the cost and changes no outcome.
+
+## Stage 1: result. Budget not met; stage 2 not implemented
+
+The re-check was added to the recorder behind a switch that only tests set (`globalThis.__tfReconfirm` in the recorder's isolated world), **default `off`**. With it off the recorder behaves as before: `cargo test -p tf-capture`, 65 passed, 0 failed, 7 ignored (two of those are the new measurements). Two runs, same machine, headless Chrome 157:
+
+| Page | Situation | Run 1: median / max per batch | Run 2: median / max per batch | Under 2 ms? |
+|---|---|---|---|---|
+| 50 rows | row button pressed 20 times (60 batches) | 0.30 / 0.60 ms | 0.30 / 0.70 ms | yes |
+| 50 rows | table drawn again under a resting pointer (10 batches) | 0.40 / 0.50 ms | 0.30 / 0.50 ms | yes |
+| 300 rows | row button pressed 20 times | 1.20 / **2.00 ms** | 1.10 / **2.00 ms** | **no** (at the limit) |
+| 300 rows | table drawn again | 1.20 / **2.00 ms** | 1.20 / 1.80 ms | **no** in run 1 |
+| 3,000 rows | row button pressed 20 times | **26.7 / 42.1 ms** | **26.0 / 35.7 ms** | **no**, 13 to 21 times over |
+| 3,000 rows | table drawn again | **11.0 / 24.2 ms** | **10.6 / 22.7 ms** | **no** |
+| 50 rows | role selector (information) | 2.6 / 3.7 ms | 2.6 / 2.8 ms | — |
+| 300 rows | role selector (information) | 18.8 / 22.9 ms | 14.7 / 21.0 ms | — |
+| 3,000 rows | role selector (information) | 715 / 738 ms | 725 / 835 ms | — |
+
+`performance.now()` in the page has 0.1 ms resolution; 2.00 ms counts as over under the rule written beforehand ("at or over").
+
+What the measurement also showed, true at every size: every re-check held (the target was still the one match), and the real click after twenty "presses" was verified before the action with that row's own locator (`tr:nth-child(1501) > td:nth-child(2) > button` on 3,000 rows). So the re-check works; it costs too much on large pages.
+
+**Where the time goes (proven in part).** The engine's query, not the shadow-root walk. On 3,000 rows a batch that brings the whole table (walked in full) costs less than a batch that adds one `<span>` to a button but re-checks a longer selector. Hypothesis, not tested: the engine evaluates CSS itself, over the whole document, so that it can look inside open shadow roots; the browser's own `querySelectorAll` would be far cheaper but is not the matcher a generated test runs, so using it would need its own safety argument. Not tried: that would be a workaround of the kind you ruled out.
+
+**Stopped here, as agreed.** Re-confirm stays off. With the committed code the reference application stays at 4 of 13 verified locators and its replay at `incomplete`. Cross-origin replay is not validated.
+
+**Options for your decision (none started):**
+
+- **A. Accept the limitation.** On pages that redraw the pressed element (Material UI and similar), most actions are `unresolved`. Nothing wrong is ever generated; the user sees which actions lack a locator.
+- **B. Re-confirm only where it is cheap, decided before the change.** When the resolver makes a check ahead (in its own task, outside every handler), it also times one query of the selector. The callback re-checks only entries whose query was well under the budget; every other entry is dropped as today. Safety rule unchanged, and the fallback is today's behaviour. Not measured: how well one timed query predicts the next. On 300 rows the same query varied from 1.1 to 2.0 ms, so a margin is needed and an occasional batch over 2 ms is possible. The cost on the reference application itself also needs measuring again with the cheaper shadow-root walk. It would go through the same steps: budget first, then measurement, then your approval.
+- **C. Change the budget.** That is your call. I do not recommend it without a reason beyond making the numbers pass.
+
+Reproduce: `cargo test -p tf-capture --test reconfirm -- --ignored --nocapture --test-threads 1`.
+
+Full workspace suite afterwards: 200 passed, 2 failed, 11 ignored. One failure is the known `tf-redact` timing test. The other is new and unexplained: in `waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes`, one process of a stopped replay was still alive 500 ms after the stop. The test alone then passed 3 of 3. The replay stage runs no recorder code, so this change is an unlikely cause, but that is not proven. The test does not record which process it was; that is the first thing to add if it happens again.
 
 ## Phase 2: what can leave a replay
 
@@ -313,7 +350,7 @@ Existing expectations changed: none. The Day 4 replay tests pass with the strict
 
 ## Needed from you
 
-1. A decision on the architecture review (Phase 1): re-confirm on change, another option, or the limitation.
+1. After stage 1 (budget not met): option A, B or C in "Stage 1: result".
 2. A13 needs the machine back in its Day 1 state. A reboot is the first thing I would try.
 3. How a session in a database is named on the command line, before the CLI switches.
 
@@ -325,5 +362,6 @@ cargo test -p tf-store
 cargo test -p tf-store --release storage_cost -- --ignored --nocapture
 cargo test -p tf-codegen the_storage_backend
 cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture
+cargo test -p tf-capture --test reconfirm -- --ignored --nocapture --test-threads 1
 cargo test --workspace --no-fail-fast
 ```
