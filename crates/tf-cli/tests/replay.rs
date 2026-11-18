@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tf_capture::browser::chrome_path;
-use tf_capture::testkit::{pid_alive, seeds, temp_root, Page, Server};
+use tf_capture::testkit::{seeds, temp_root, Page, Server};
 use tf_model::*;
 use tf_redact::{b64, pct, Redactor};
 use traceforge::record::{record, RecordOptions};
@@ -266,16 +266,22 @@ async fn reference_flow_replays_offline_and_is_verified() {
     let r = failed("missing-response", &|f| f.retain(|x| x["url"] != "/api/login?cause=signin"), &["no recorded answer for POST /api/login?cause=…", "nothing was recorded for this method and path"]);
     assert_eq!(r["unexpected_requests"][0]["kind"], "unmatched");
     // 10. Two different recorded calls that only redacted values tell apart: neither is served.
+    // The twin's id follows the last fixture, and how many fixtures there are depends on how many background
+    // polls the recording caught (10 or more): never assume a count.
+    let twin_id = std::cell::Cell::new(0);
     let r = failed("ambiguous", &|f| {
         let mut twin = f.iter().find(|x| x["url"] == "/api/login?cause=signin").unwrap().clone();
-        twin["id"] = json!(f.len() + 1);
+        twin_id.set(f.len() + 1);
+        twin["id"] = json!(twin_id.get());
         twin["url"] = json!("/api/login?cause={{secret:92}}");
         f.iter_mut().find(|x| x["url"] == "/api/login?cause=signin").unwrap()["url"] = json!("/api/login?cause={{secret:91}}");
         f.push(twin);
     }, &["which are different calls"]);
     assert_eq!(r["unexpected_requests"][0]["kind"], "ambiguous");
-    assert!(!r["served_fixtures"].as_array().unwrap().iter().any(|id| id == 1 || id == 11), "no arbitrary choice was made: {}", r["served_fixtures"]);
-    assert!(strings(&r["failures"]).contains("the page made the call but it did not match (it fits recorded calls 1, 11 and they cannot be told apart)"));
+    let twin = twin_id.get();
+    assert!(!r["served_fixtures"].as_array().unwrap().iter().any(|id| id == 1 || id == twin), "no arbitrary choice was made: {}", r["served_fixtures"]);
+    assert!(strings(&r["failures"]).contains(&format!("the page made the call but it did not match (it fits recorded calls 1, {twin} and they cannot be told apart)")), "{}
+timeouts: {}", strings(&r["failures"]), r["timeouts"]);
     // 11. The page sends another body than was recorded.
     failed("body-mismatch", &|f| for x in f.iter_mut().filter(|x| x["method"] == "POST" && x["url"] == "/api/items?cause=add") { let b = x["requestBody"].as_str().unwrap().replace("Gamma", "Delta"); x["requestBody"] = json!(b); }, &["body /name: differs from the recording"]);
     // 7. A call made more often than recorded is not given an old answer again.
@@ -510,17 +516,67 @@ fn a_recovered_session_is_never_a_trusted_pass() {
 }
 
 /// Every process below `pid`, from one snapshot of the process table.
-fn descendants(pid: u32) -> Vec<u32> {
-    let out = Command::new("powershell").args(["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"]).output().unwrap();
-    let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| { let mut p = l.split_whitespace().map(|x| x.parse().ok()); Some((p.next()??, p.next()??)) }).collect();
-    let mut all = vec![pid];
+/// A process as Windows lists it. An id alone does not name a process: Windows gives the id of a process that
+/// has ended to a later one, and a process keeps its parent's id after that parent has ended. `created`
+/// (FILETIME) tells them apart.
+#[derive(Debug, Clone, PartialEq)]
+struct OsProcess { pid: u32, ppid: u32, created: u64, name: String, role: String }
+
+fn processes() -> Vec<OsProcess> {
+    let script = "Get-CimInstance Win32_Process | ForEach-Object { $c = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 }; \"$($_.ProcessId)`t$($_.ParentProcessId)`t$c`t$($_.Name)`t$($_.CommandLine)\" }";
+    let out = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| {
+        let f: Vec<&str> = l.splitn(5, '\t').collect();
+        let (name, cmd) = (f.get(3)?.to_string(), f.get(4).copied().unwrap_or(""));
+        let role = match name.to_ascii_lowercase().as_str() {
+            "chrome.exe" | "chrome-headless-shell.exe" => cmd.split("--type=").nth(1).map_or("browser".into(), |t| format!("browser: {}", t.split_whitespace().next().unwrap_or(""))),
+            "node.exe" if cmd.contains(" test ") => "node: Playwright runner".into(),
+            "node.exe" => format!("node: ...{}", cmd.chars().rev().take(70).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+            "conhost.exe" => "console host".into(),
+            _ => name.clone(),
+        };
+        Some(OsProcess { pid: f[0].parse().ok()?, ppid: f[1].parse().ok()?, created: f[2].parse().ok()?, name, role })
+    }).collect()
+}
+
+/// Everything started by `root`, from one listing: a child is created after its parent. A process listed under a
+/// parent's id but created before that parent belongs to an earlier holder of the id, and is returned apart.
+fn descendants(root: u32) -> (Vec<OsProcess>, Vec<OsProcess>) {
+    let all = processes();
+    let Some(top) = all.iter().find(|p| p.pid == root).cloned() else { return (vec![], vec![]) };
+    let (mut tree, mut foreign) = (vec![top], vec![]);
     let mut i = 0;
-    while i < all.len() {
-        let children: Vec<u32> = pairs.iter().filter(|(child, parent)| *parent == all[i] && !all.contains(child)).map(|p| p.0).collect();
-        all.extend(children);
+    while i < tree.len() {
+        let parent = tree[i].clone();
+        for p in all.iter().filter(|p| p.ppid == parent.pid && p.pid != parent.pid) {
+            if tree.contains(p) || foreign.contains(p) { continue; }
+            if p.created >= parent.created { tree.push(p.clone()) } else { foreign.push(p.clone()) }
+        }
         i += 1;
     }
-    all[1..].to_vec()
+    tree.remove(0);
+    (tree, foreign)
+}
+
+/// `traceforge` with `args`, its descendants listed over and over while it runs: every process it started that
+/// lived long enough to be listed once. Returns (exit code, what it printed, those processes).
+fn run_watched(args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, Vec<OsProcess>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_traceforge")).args(args).envs(env.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut seen: Vec<OsProcess> = Vec::new();
+    while child.try_wait().unwrap().is_none() {
+        for p in descendants(child.id()).0 { if !seen.contains(&p) { seen.push(p); } }
+    }
+    let out = child.wait_with_output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), seen)
+}
+
+/// Those of `tree` still running (same id AND same creation time), and the later processes that were given an id
+/// of the tree in the meantime.
+fn still_running(tree: &[OsProcess]) -> (Vec<OsProcess>, Vec<OsProcess>) {
+    let now = processes();
+    let alive = tree.iter().filter(|p| now.iter().any(|q| q.pid == p.pid && q.created == p.created)).cloned().collect();
+    let reused = now.into_iter().filter(|q| tree.iter().any(|p| p.pid == q.pid && p.created != q.created)).collect();
+    (alive, reused)
 }
 
 /// 20. Nothing waits for ever: a missing answer is reported within the step limit, and a replay that still does
@@ -541,30 +597,52 @@ async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
     // The button no longer calls the API: the step's wait ends at its limit and says the call was never made.
     let silent = Server::start_in(4571, true, &frontend("replay-stuck-silent", &PANEL.replace("if (save) save.onclick", "if (false) save.onclick")));
     let started = Instant::now();
-    let (code, text, r) = verify(&project, &silent.url(), &[], &[("TF_STEP_TIMEOUT_MS", "1200")]);
+    let (p, m) = (project.to_string_lossy().into_owned(), modules().to_string_lossy().into_owned());
+    let (code, text, seen) = run_watched(&["verify", &p, "--base", &silent.url(), "--playwright", &m], &[("TF_STEP_TIMEOUT_MS", "1200")]);
+    let (code, r) = (code.unwrap(), json_file(&project.join("traceforge-replay.json")));
     println!("{text}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (alive, _) = still_running(&seen);
+    println!("normal end: {} processes seen while it ran, {} still running 500 ms after it exited", seen.len(), alive.len());
+    assert!(seen.iter().any(|p| p.role == "browser"), "the browser was seen while the replay ran: {seen:#?}");
+    assert!(alive.is_empty(), "left running after a replay that ended by itself: {alive:#?}");
     assert!(code == 1 && started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
     assert_eq!((&r["status"], &r["timeouts"][0]["the_page_made_the_call"], &r["failed_actions"][0]["kind"]), (&json!("failed"), &json!(false), &json!("answer_timeout")));
     assert!(strings(&r["failures"]).contains("was not answered within 1200 ms: the page never made it"), "{}", r["failures"]);
 
     // A step that would wait ten minutes, and a limit of six seconds on the whole replay.
     let gone = Server::start_in(4572, true, &frontend("replay-stuck-gone", &PANEL.replace(r#"<button id="save">Save</button>"#, "")));
-    let (p, m) = (project.to_string_lossy().into_owned(), modules().to_string_lossy().into_owned());
     let started = Instant::now();
     let child = Command::new(env!("CARGO_BIN_EXE_traceforge")).args(["verify", &p, "--base", &gone.url(), "--playwright", &m, "--timeout", "6"]).env("TF_STEP_TIMEOUT_MS", "600000").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     tokio::time::sleep(Duration::from_millis(4000)).await;
-    let tree = descendants(child.id());
+    let (tree, foreign) = descendants(child.id());
     let out = child.wait_with_output().unwrap();
     let (took, text) = (started.elapsed(), String::from_utf8_lossy(&out.stdout).into_owned());
-    println!("stopped after {took:?}; {} processes had been started\n{text}", tree.len());
+    println!("stopped after {took:?}; {} processes had been started:", tree.len());
+    for p in &tree { println!("  pid {:>6}  parent {:>6}  {}", p.pid, p.ppid, p.role); }
+    for p in &foreign { println!("  NOT the replay's: pid {} ({}) names parent {} but was created before it", p.pid, p.role, p.ppid); }
+    println!("{text}");
     assert!(took < Duration::from_secs(20) && out.status.code() == Some(3) && text.starts_with("INCOMPLETE"), "{took:?} {text}");
     let r = json_file(&project.join("traceforge-replay.json"));
     assert_eq!((&r["status"], &r["replay_verified"]), (&json!("incomplete"), &json!(false)));
     assert!(strings(&r["gaps"]).contains("did not finish within 6 s and was stopped") && r["timeouts"].as_array().unwrap().len() >= 2, "{}", serde_json::to_string_pretty(&r).unwrap());
     assert!(tree.len() >= 3, "node, its worker and the browser were running: {tree:?}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let alive: Vec<u32> = tree.iter().copied().filter(|p| pid_alive(*p)).collect();
-    assert!(alive.is_empty(), "left running after the replay was stopped: {alive:?}");
+    let (alive, reused) = still_running(&tree);
+    for p in &reused { println!("  id {} now belongs to a later process: {} (parent {})", p.pid, p.role, p.ppid); }
+    assert!(alive.is_empty(), "left running after the replay was stopped: {alive:#?}");
+
+    // Forced: the replay process itself is killed from outside, mid-replay. Nothing it started may stay.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_traceforge")).args(["verify", &p, "--base", &gone.url(), "--playwright", &m, "--timeout", "600"]).env("TF_STEP_TIMEOUT_MS", "600000").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    let (tree, _) = descendants(child.id());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (alive, _) = still_running(&tree);
+    println!("forced: traceforge killed with {} processes started; {} still running 500 ms later", tree.len(), alive.len());
+    assert!(tree.iter().any(|p| p.role == "browser"), "the browser was running when traceforge was killed: {tree:#?}");
+    assert!(alive.is_empty(), "left running after traceforge itself was killed: {alive:#?}");
 
     // Nothing serving the application at all: the replay does not start, and says what it needs.
     let (code, text, r) = verify(&project, "http://localhost:4579", &[], &[]);
