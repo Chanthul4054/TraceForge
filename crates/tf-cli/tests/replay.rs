@@ -266,11 +266,12 @@ async fn reference_flow_replays_offline_and_is_verified() {
     let r = failed("missing-response", &|f| f.retain(|x| x["url"] != "/api/login?cause=signin"), &["no recorded answer for POST /api/login?cause=…", "nothing was recorded for this method and path"]);
     assert_eq!(r["unexpected_requests"][0]["kind"], "unmatched");
     // 10. Two different recorded calls that only redacted values tell apart: neither is served.
-    // The twin's id follows the last fixture, and how many fixtures there are depends on how many background
-    // polls the recording caught (10 or more): never assume a count.
-    let twin_id = std::cell::Cell::new(0);
+    // Both ids come from the fixtures: the twin's follows the last one, and the sign-in's own id depends on how many
+    // background polls the recording caught before it (Day 5: a count of 10 assumed; Day 6: id 1 assumed).
+    let (login_id, twin_id) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let r = failed("ambiguous", &|f| {
         let mut twin = f.iter().find(|x| x["url"] == "/api/login?cause=signin").unwrap().clone();
+        login_id.set(twin["id"].as_u64().unwrap() as usize);
         twin_id.set(f.len() + 1);
         twin["id"] = json!(twin_id.get());
         twin["url"] = json!("/api/login?cause={{secret:92}}");
@@ -278,9 +279,9 @@ async fn reference_flow_replays_offline_and_is_verified() {
         f.push(twin);
     }, &["which are different calls"]);
     assert_eq!(r["unexpected_requests"][0]["kind"], "ambiguous");
-    let twin = twin_id.get();
-    assert!(!r["served_fixtures"].as_array().unwrap().iter().any(|id| id == 1 || id == twin), "no arbitrary choice was made: {}", r["served_fixtures"]);
-    assert!(strings(&r["failures"]).contains(&format!("the page made the call but it did not match (it fits recorded calls 1, {twin} and they cannot be told apart)")), "{}
+    let (login, twin) = (login_id.get(), twin_id.get());
+    assert!(!r["served_fixtures"].as_array().unwrap().iter().any(|id| id == login || id == twin), "no arbitrary choice was made: {} (sign-in {login}, twin {twin})", r["served_fixtures"]);
+    assert!(strings(&r["failures"]).contains(&format!("the page made the call but it did not match (it fits recorded calls {login}, {twin} and they cannot be told apart)")), "{}
 timeouts: {}", strings(&r["failures"]), r["timeouts"]);
     // 11. The page sends another body than was recorded.
     failed("body-mismatch", &|f| for x in f.iter_mut().filter(|x| x["method"] == "POST" && x["url"] == "/api/items?cause=add") { let b = x["requestBody"].as_str().unwrap().replace("Gamma", "Delta"); x["requestBody"] = json!(b); }, &["body /name: differs from the recording"]);
