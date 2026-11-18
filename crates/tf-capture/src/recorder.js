@@ -34,8 +34,6 @@
 
   // The same elements Playwright retargets a click to.
   const INTERACTIVE = 'button,select,input,[role=button],[role=checkbox],[role=radio],a,[role=link]';
-  // The one rule for a check: exactly one match, and it is the target (or the interactive element holding it).
-  const hits = (els, el) => els.length === 1 && (els[0] === el || (els[0].matches(INTERACTIVE) && els[0].contains(el)));
   // Each candidate is generated AND resolved by the engine: `matches` is its count, never an estimate.
   const locators = el => {
     const list = [];
@@ -47,7 +45,9 @@
         if (list.some(l => l.selector === r.selector)) continue;
         // Already structure-only: the fallback would repeat the same search (it is the expensive one on large pages).
         structural = !r.selector.includes('internal:');
-        list.push({ kind, selector: r.selector, code: pw.utils.asLocator('javascript', r.selector), matches: r.elements.length, hits_target: hits(r.elements, el) });
+        const hit = r.elements[0];
+        list.push({ kind, selector: r.selector, code: pw.utils.asLocator('javascript', r.selector), matches: r.elements.length,
+                    hits_target: r.elements.length === 1 && (hit === el || (hit.matches(INTERACTIVE) && hit.contains(el))) });
       } catch (e) {}
     }
     return list;
@@ -92,62 +92,22 @@
   //    does not. Returns false if it finds one that was not being watched until now. Walks the page, so it is
   //    only ever called from the resolver's own task. A root attached after this walk is NOT seen: see DAY2.md.
   const roots = new Set();
-  // `tops`: only these subtrees (the nodes a change added), not the whole page.
-  const watchShadows = (tops = [document]) => {
+  const watchShadows = () => {
     let all = true;
-    const host = el => { const r = el.shadowRoot; if (!r) return; if (!roots.has(r)) { all = false; roots.add(r); observer.observe(r, OBSERVE); } walk(r); };
-    const walk = root => { for (const el of root.querySelectorAll('*')) host(el); };
-    for (const t of tops) { if (t.nodeType === 1) host(t); walk(t); }
+    const walk = root => { for (const el of root.querySelectorAll('*')) if (el.shadowRoot) { if (!roots.has(el.shadowRoot)) { all = false; roots.add(el.shadowRoot); observer.observe(el.shadowRoot, OBSERVE); } walk(el.shadowRoot); } };
+    walk(document);
     return all;
   };
 
-  // Re-confirm on change (DAY5.md, stage 1). When the observer reports a change, the checks ahead of the
-  // elements under the pointer and in focus are run again at once with the selectors already generated: same
-  // engine, same rule. An entry that still holds was checked against the page as it is after the change, so it
-  // stays; every other entry is dropped as before. Runs in the observer's callback, never in an event handler.
-  // Modes: 'off'; 'structural' (only entries whose selectors are all structure-only, the cheap kind);
-  // 'measure' (re-check every kind, keep nothing: the cost is recorded and no outcome changes).
-  // shortcut: the mode is a switch tests set in this world; stage 2 decides the default (budget in DAY5.md).
-  const RECONFIRM = 'off';
-  const structural = l => !l.selector.includes('internal:');
-  const relog = globalThis.__tfReconfirmLog = []; // per batch, for tests: { ms, checks, held, structural, added }
-  const reconfirm = recs => {
-    const mode = globalThis.__tfReconfirm || RECONFIRM;
-    if (mode === 'off' || !pw) return null;
-    const els = [...new Set([hot.pointer, hot.focus])].filter(el => el && el.isConnected && cache.has(el));
-    if (!els.length) return null;
-    const t0 = performance.now(), hold = new Map();
-    const added = [];
-    for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) added.push(n);
-    watchShadows(added); // the rest of the page's shadow roots were watched when the entry was made
-    let checks = 0, all = true;
-    for (const el of els) {
-      const c = cache.get(el);
-      if (!c.list.every(structural)) { all = false; if (mode !== 'measure') continue; }
-      checks++;
-      const list = c.list.map(l => {
-        try { const found = pw.querySelectorAll(pw.parseSelector(l.selector), document); return { ...l, matches: found.length, hits_target: hits(found, el) }; }
-        catch (e) { return { ...l, matches: 0, hits_target: false }; }
-      });
-      if (mode !== 'measure' && list.some(l => l.hits_target)) hold.set(el, { ...c, list, state: stateOf(el) });
-    }
-    if (hold.size) sig = sheets(); // the re-check saw the style sheets as they are now
-    if (relog.length < 2000) relog.push({ ms: performance.now() - t0, checks, held: hold.size, structural: all, added: added.length });
-    return hold;
-  };
-
-  // `live`: called by the observer itself, so outside every event handler of the recorder's (re-confirm may run).
-  const changed = (recs, live) => {
+  const changed = recs => {
     const r = recs && recs[0];
     if (r) lastChange = `${r.type} on <${(r.target.nodeName || '').toLowerCase()}${r.target.id ? '#' + r.target.id : ''}>${r.attributeName ? ' [' + r.attributeName + ']' : ''}`;
-    const hold = live && reconfirm(recs);
-    for (const [el, c] of cache) if (c.ahead && !c.used && !(hold && hold.has(el))) spec.unused++;
+    for (const c of cache.values()) if (c.ahead && !c.used) spec.unused++;
     cache.clear();
-    if (hold) for (const [el, c] of hold) cache.set(el, c);
     for (const j of jobs) j.changed = true;
     if (retries < RETRIES && (hot.pointer || hot.focus) && !quiet) quiet = setTimeout(() => { quiet = 0; retries++; schedule(); }, QUIET_MS);
   };
-  const observer = new MutationObserver(recs => changed(recs, true));
+  const observer = new MutationObserver(changed);
   // Changes the observer has seen but not yet reported count too.
   const flush = () => {
     if (!watching) return;
