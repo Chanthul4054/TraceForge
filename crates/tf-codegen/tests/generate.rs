@@ -693,3 +693,26 @@ fn the_storage_backend_does_not_show_in_what_is_generated() {
     assert!(file(&a, "flow.fixtures.json").contains("{{secret:") && !file(&a, "flow.fixtures.json").contains("tok_Zq81"), "redacted before either backend saw it");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Day 6: a cross-origin API call comes with the browser's CORS preflight. The preflight is not a resource the
+/// replay blocks (it is never replayed; the call itself is answered from its fixture), so it raises no "other
+/// origin" warning and is not a fixture. A real resource from another origin still raises the warning.
+#[test]
+fn t17_a_cors_preflight_is_not_reported_as_a_blocked_resource() {
+    let mut b = B::new();
+    let other = |b: &mut B, kind: &str, method: &str, url: &str, headers: Headers| b.push(Event::Exchange(Exchange {
+        request_id: format!("r{}", b.0.len()), resource_type: kind.into(), method: method.into(), url: url.into(), req_headers: headers,
+        req_body: None, status: Some(204), res_headers: Headers::new(), mime: String::new(), res_body: None, body: BodyState::NotRecorded,
+        completion: Completion::Finished, attribution: Attribution::Unanalyzed, ended_ms: None, issued_by: None,
+    }));
+    let sign_in = b.act(ActionKind::Click, "Sign in", None);
+    other(&mut b, "Other", "OPTIONS", "http://api.test:3001/login", Headers::from([("access-control-request-method".into(), "POST".into()), ("origin".into(), ORIGIN.into())]));
+    let call = b.api("POST", "/login", Some("{}"), "{}", by(sign_in));
+    b.exchange(call).url = "http://api.test:3001/login".into();
+    other(&mut b, "Image", "GET", "https://cdn.test/avatar.svg", Headers::new());
+    let g = gen(&b.end());
+    assert_eq!(g.report.warnings.iter().map(|w| (w.what.as_str(), w.reason.as_str())).collect::<Vec<_>>(),
+        [("other origin", "the page loaded resources from https://cdn.test; replay blocks every origin but the one under test")]);
+    assert_eq!(fixtures(&g).iter().map(|f| (f["method"].as_str().unwrap(), f["url"].as_str().unwrap())).collect::<Vec<_>>(), [("POST", "http://api.test:3001/login")], "the preflight is not a fixture");
+    assert!(g.report.missing_fixtures.is_empty(), "{:?}", g.report.missing_fixtures);
+}

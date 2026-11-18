@@ -292,8 +292,12 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     let mut frontend: BTreeSet<String> = BTreeSet::new(); // paths of the application's own files, as recorded
     for r in recs {
         let Event::Exchange(e) = &r.event else { continue };
+        // A CORS preflight is the browser asking before a cross-origin fetch/XHR; it is never replayed (Playwright
+        // answers the call itself from its fixture), so it is not a resource replay would block.
+        let preflight = e.method == "OPTIONS" && e.req_headers.keys().any(|k| k.eq_ignore_ascii_case("access-control-request-method"));
         if !tf_analyze::is_api(e) {
-            if let Some((o, _)) = split_url(&e.url).filter(|(o, _)| *o != origin) {
+            if preflight {
+            } else if let Some((o, _)) = split_url(&e.url).filter(|(o, _)| *o != origin) {
                 other_origins.entry(o.to_string()).or_insert(r.seq);
             } else if e.method == "GET" {
                 frontend.insert(relative(&e.url, &origin).split('?').next().unwrap_or("").to_string());
