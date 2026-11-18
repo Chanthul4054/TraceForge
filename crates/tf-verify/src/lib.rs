@@ -256,7 +256,10 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
         warnings.push(format!("{} file(s) were fetched from the base URL that the recording did not see: {}", unrecorded.len(), unrecorded.join(", ")));
     }
     if !blocked.is_empty() {
-        warnings.push(format!("{} request(s) to other origins were blocked; a page that needs them behaves differently", blocked.len()));
+        // Counted like the evidence line counts them (every request), with the distinct addresses beside: the log
+        // hides query values, so many requests can share one address (Day 6: 11 avatars, 1 address, reported as "1").
+        let all = of("request").filter(|e| e["outcome"] == "blocked_origin").count();
+        warnings.push(format!("{all} request(s) to other origins were blocked ({} distinct address(es)); a page that needs them behaves differently", blocked.len()));
     }
 
     // Documents.
@@ -522,6 +525,17 @@ mod tests {
     }
     fn ran(outcome: &str) -> Run {
         Run { outcome: Some(outcome.into()), playwright: "1.65.1".into(), base: "http://localhost:1".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn blocked_requests_to_other_origins_are_counted_the_same_way_in_warning_and_evidence() {
+        let mut log = good_log();
+        for _ in 0..3 { log.insert(2, json!({"t": "request", "outcome": "blocked_origin", "method": "GET", "url": "https://cdn.test/avatar.svg?seed=x", "type": "image"})); }
+        log.insert(2, json!({"t": "request", "outcome": "blocked_origin", "method": "GET", "url": "https://cdn.test/logo.png", "type": "image"}));
+        let r = judge(&gen(), &log, &ran("passed"));
+        assert!(r.warnings.contains(&"4 request(s) to other origins were blocked (2 distinct address(es)); a page that needs them behaves differently".to_string()), "{:?}", r.warnings);
+        assert!(r.evidence.iter().any(|e| e.ends_with("4 request(s) to other origins were blocked")), "{:?}", r.evidence);
+        assert_eq!(r.external_requests["requests_to_other_origins_blocked"].as_array().unwrap().len(), 2, "the report lists each address once");
     }
 
     #[test]
