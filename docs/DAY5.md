@@ -1,16 +1,16 @@
 # TraceForge — Day 5 Report
 
-Date: 2026-11-16, continued 2026-11-17. Scope: cross-application validation, replay request policy, SQLite storage, A13.
+Date: 2026-11-16, continued 2026-11-17, closed out 2026-11-18 (see "Day 5 closure" below). Scope: cross-application validation, replay request policy, SQLite storage, A13.
 
-**Day 5 is not complete.** Two of its five phases are done, one is done with an open question, and two did not reach their goal:
+**Day 5 is not complete.** Three of its five phases are done; two did not reach their goal: the second application is not validated (option A accepts that), and A13 is open. State on 2026-11-18:
 
 | Phase | State |
 |---|---|
-| 1. Second reference application | **Built, run, recorded, diagnosed. Not validated.** With the committed code 4 of 13 recorded actions get a verified locator and the replay is `incomplete`. The cause is established and a fix was proposed (architecture review, 2026-11-17). Stage 1 of it was approved and measured: **the cost budget was not met on 300 and 3,000 rows, so stage 2 was not implemented** and the fix stays off. A further decision is needed |
-| 2. Replay request policy | Done. 19 ways out tested in a real browser; 0 API requests reached a server. **One unexplained failure of the isolation check, once in 14 runs** (below) |
+| 1. Second reference application | **Built, run, recorded, diagnosed. Not validated.** 4 of 13 recorded actions get a verified locator and the replay is `incomplete`; cross-origin replay is not validated. The cause is established; the proposed fix failed its cost budget at stage 1 and was rejected. **Decision (2026-11-18): option A, the limitation is accepted.** The dormant code is removed |
+| 2. Replay request policy | Done. 19 ways out tested in a real browser; 0 API requests reached a server. One unexplained failure of 2026-11-16, recorded as the isolation check; possibly a test defect found on 2026-11-18 instead (closure, below) |
 | 3. SQLite storage | Done. Same contract, 9 more tests. Not wired into the CLI |
-| 4. A13 | **Still OPEN. Failed 5 of 5 today.** The Day 1 baseline commit fails the same way on the machine as it is now |
-| 5. Tests and documents | Done. One unchanged timing test fails on the machine as it is now |
+| 4. A13 | **Still OPEN.** Failed 5 of 5 on 2026-11-16 and 5 of 5 on 2026-11-18 (+10.6 to +12.8 ms against 10 ms; per call within budget). The page load without a recorder is still twice Day 1's |
+| 5. Tests and documents | Done. Final suite 202 passed, 0 failed, 9 ignored. The redaction timing test is fixed (cause in the code, not the machine); two test defects in the replay tests are fixed |
 
 Product decision recorded (user, 2026-11-16): the user supplies the frontend build or a running frontend server. TraceForge does not record frontend files. Replay is: user-provided frontend, recorded API fixtures, backend unavailable, isolation checked independently. It is not described as completely hermetic.
 
@@ -26,7 +26,126 @@ Product decision recorded (user, 2026-11-16): the user supplies the frontend bui
 | `ebd78c7` | `Access-Control-Allow-Credentials` is not redacted |
 | `74dc6c6` | Continuation report, architecture review |
 | `fa73efd` | Stage 1 budget, committed before any measurement |
-| (this commit) | Re-confirm behind a test switch, default off; stage 1 measurements; results |
+| `ca34d61` | Re-confirm behind a test switch, default off; stage 1 measurements; results |
+| `6da1ade` | Dormant re-confirm code removed (option A) |
+| `fa70fda` | Redaction: shared regexes, 5.7-6.7 s to 0.7 s, output unchanged |
+| `279bce1` | Replay tests: processes named by id and creation time, normal and forced shutdown checked, ambiguous-fixture case fixed |
+| (this commit) | Day 5 closure report, DESIGN.md rev 11, ledger |
+
+## Day 5 closure (2026-11-18)
+
+Starting point: `development` at `ca34d61`, working tree clean, reference application at `0729f68`. The machine had been restarted that morning.
+
+### Where things stand
+
+| | |
+|---|---|
+| **Implemented and validated** | Replay request policy (Phase 2). SQLite backend behind the same contract (Phase 3, not used by the CLI). CORS flag not redacted (`ebd78c7`). Labelled short ids not treated as secrets (`80cf265`). Recorder profile without password manager, nothing else changed (`80cf265`, regression test). Redaction speed: shared regexes (`fa70fda`). Teardown test names processes by id and creation time, and checks the normal end, the timeout stop and a killed `traceforge` (`279bce1`). Ambiguous-fixture case uses the real twin id (`279bce1`) |
+| **Implemented, not fully validated** | Cross-origin replay: it passed 3 of 3 only under the rejected experiment; with the committed code the reference replay is `incomplete`, so it is **not validated** |
+| **Investigated and deliberately deferred** | Re-confirm on change (rejected, option A). Window size in the recording. An honest end-of-dispatch for `submit` events the page stops. A job-object kill for `verify` (below) |
+| **Known limitations** | Reference application: 4 of 13 verified locators, 9 `unresolved`. Sign-in request attribution `ambiguous`. A label of neutral words plus a random part under 20 characters is not redacted |
+| **Open issues** | A13 (failed 5 of 5 today). The isolation failure of 2026-11-16 (not reproduced, possibly not what it was recorded as; below). The teardown failure of 2026-11-17 (not reproduced; cause not established) |
+
+### Locator decision: option A, final (user, 2026-11-18)
+
+The limitation is accepted: on the reference application 4 of 13 actions get a verified locator, and the other 9 stay `unresolved` with their reason. A missing locator is preferred to a wrong verified one. Not authorised and not done: stage 2 or 3 of re-confirm, a different budget, a re-check that depends on timing, weaker mutation checks, guessed or positional selectors, a redesign.
+
+Why re-confirm was rejected: a re-check costs as much as the engine's query, and the query grows with the page. Per batch, against a 2 ms budget (maximum), two runs: 50 rows 0.7 ms; 300 rows 2.00 ms; 3,000 rows 26 ms median, 36 to 42 ms max (structure-only selectors). Role selectors: 2.6, 15 to 19 and 715 to 725 ms median. Full tables under "Stage 1: result".
+
+Cleanup (`6da1ade`): the dormant code is removed. `recorder.js` is byte for byte what it was at `74dc6c6`, before the experiment, and the measurement test went with it. Reason: with option A it can never run in production, yet it ran a wrapper on every page change of every recorded page and kept a switch in the recorder's world. Kept: every measurement here and in the ledger, and the code in commit `ca34d61`. To reproduce the measurements: `git worktree add ../tf-stage1 ca34d61`, then in that directory `cargo test -p tf-capture --test reconfirm -- --ignored --nocapture --test-threads 1`. Production path after cleanup: `cargo test -p tf-capture`, 65 passed, 0 failed, 5 ignored, the same as before the experiment.
+
+### Priority 1: the process left running after a stopped replay
+
+**What the failure of 2026-11-17 was.** `waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes` lists the processes under `traceforge verify` once, 4 s into a replay that cannot finish, and checks 500 ms after `traceforge` exits that none of them still runs. Once, under the full suite, one id (3672) was still listed. The test knew ids only, so which process it was, and whether it was even the same process, cannot be recovered.
+
+**How `verify` stops a replay (read from the code).** On its time limit it runs `taskkill /PID <node> /T /F` (node is the Playwright runner, kept as a `Child`, so its own id cannot be reused while `verify` waits), then kills node and waits for node only. It does not wait for the runner's worker or the browser. The guarantee for those is the job object: `traceforge verify` puts itself in a kill-on-close job before it starts anything (`main.rs`), every process it starts inherits the job, breakaway is not allowed, and when `traceforge` exits Windows ends every process still in the job. `taskkill`'s exit status is not checked.
+
+**What was wrong in the test (proven).** It identified a process by id alone, in two ways that Windows does not support:
+
+1. An id is reused. Between the listing and the check (about 3 s, under a suite that starts and stops hundreds of processes) an id of the tree can be given to an unrelated new process, which then counts as "left running".
+2. A process keeps its parent's id after the parent has ended. An unrelated older process whose dead parent had the id now held by one of the replay's processes is listed as that process's child, joins the tree, and is never killed by the replay.
+
+The test now names a process by id **and** creation time, keeps out a "child" created before its parent, and lists each survivor with id, parent id and role (Playwright runner, worker, browser, GPU, renderer, utility, crashpad, console host).
+
+**Which of these, or something else, caused the one failure: not established.** It did not recur in any run since (below), and the run that failed kept no names. Proven: the replay's own processes all go in every observed case. Hypothesis, the most likely: a false positive of kind 1 or 2. Not ruled out: a browser process still being torn down 500 ms after `traceforge` exited, on a loaded machine.
+
+Answers to the questions asked, as far as the evidence goes:
+
+| Question | Answer |
+|---|---|
+| Which process survived; its id and parent | Unknown: the failing run kept ids only (id 3672) |
+| Direct replay process, descendant, shell or browser | Unknown for that run. Tree observed since: runner, worker, browser, crashpad, GPU, 2 utility, 3 renderers |
+| Termination requested and acknowledged | Requested (`taskkill /T /F`, then `kill`); node's exit is awaited; `taskkill`'s own result is not checked |
+| Race in tree enumeration | Yes, in the test (one listing, ids only): fixed. In `verify`, `taskkill /T` also walks ids at one moment; processes it misses are ended by the job when `traceforge` exits |
+| Termination reliable on Windows | In every observed run: 0 survivors, 500 ms after exit, for the timeout stop, a normal end and a killed `traceforge`. Termination itself is asynchronous; `verify` does not wait for the grandchildren |
+| Handles retained correctly | Node's handle is held until it is awaited. No handle is held on grandchildren, so their ids can be reused at once |
+| Can a child escape | Not through the job (no breakaway). Only a process started on the replay's behalf by a system service would; none was seen |
+| Shutdown ordering race | `verify` returns before the browser has gone; the job ends what is left when `traceforge` exits. As a library call without the CLI's job, only `taskkill` protects |
+| Does 500 ms expose a cleanup defect | Not in any observed run. Unknown for the one failure |
+
+**Not changed, a risk to know about.** `taskkill /T` follows parent ids. If it does not check creation times (Microsoft does not document either way), it could end an unrelated older process whose dead parent's id a replay process now holds. Never observed. The sound fix is to end the replay through a job object of its own instead of `taskkill`. That is a change to process management, not proven necessary, and left for your decision.
+
+**Runs since the diagnostics were added (2026-11-18):** the test alone 2 times; the replay test file 5 times in a row (7 tests in parallel each time); the full workspace suite 3 times. The teardown test passed every time: 0 survivors. Foreign "children" and reused ids are printed only when output is shown (the 7 runs outside the workspace suite): 0 of each.
+
+### A second failure found under load: the ambiguous-fixture case (test defect, fixed)
+
+`reference_flow_replays_offline_and_is_verified` failed twice today under load at `replay.rs:278` (replay file run 5; workspace run 2). The replay was right: it refused the call and said "fits recorded calls 1, 12 … cannot be told apart". The test was wrong: it adds a twin fixture with id `count + 1` and then expected the text "1, 11", i.e. exactly 10 fixtures. How many fixtures a recording has depends on how many background polls it caught (10 or more), so whenever a recording caught one more poll the test failed. The check beside it (no fixture 1 or 11 served) had the same fixed 11 and would have missed fixture 12 being served. Both now use the twin's real id; the expected text is otherwise unchanged (`279bce1`).
+
+**Bearing on the isolation failure of 2026-11-16.** That failure was recorded as "line 278, a backend counter was not 0, message lost". At the commits of that day before `d02f2d1`, line 278 is indeed the counter check. `d02f2d1` added ten lines above it, which made 278 this ambiguous-fixture check. If the run that failed already had those lines, it was this defect, not a counter. Which code that run used is not recorded, so this is a hypothesis. The isolation failure stays recorded as unexplained. Since then the counter check has passed in every run that reached it. In the two runs today that stopped at line 278 it was not reached.
+
+### Priority 2: redaction speed
+
+`one_body_with_thousands_of_new_tokens_is_fast` (one JSON body of 5,000 new 32-character hex tokens, limit 5 s) took 6.2 to 7.5 s on Day 5. Profiled on 2026-11-18, idle machine, debug build as the suite runs it, three rounds:
+
+| Part | Before | After `fa70fda` |
+|---|---|---|
+| `body()` in all | 5.74 to 6.75 s | 0.66 to 0.75 s |
+| per-string rules (`text_rules` × 5,000) | 5.27 to 5.71 s | 0.25 to 0.33 s |
+| final hunt for known secrets (`scrub`) | 0.45 to 0.51 s | 0.44 to 0.58 s |
+| placeholders (`ph` × 5,000) | 0.09 to 0.10 s | 0.09 to 0.12 s |
+| 10 regexes cloned, then one match, × 5,000 | **5.56 to 5.77 s** | — |
+| the same 10 regexes shared, one match, × 5,000 | 0.06 to 0.07 s | — |
+| the test itself | 6.69 s, **failed** | 0.71 to 0.74 s, passed (3 runs) |
+
+**Cause (proven): algorithmic, not the machine.** `text_rules` cloned its ten compiled regexes for every string, so that it could call `self` while matching. A cloned `Regex` starts with empty search caches and rebuilds them at its first match, so every string paid for building those caches again. That was 95% of the time. The slower machine only pushed an already slow path over the limit.
+
+**Fix.** The compiled regexes are held in `Arc`s and shared; nothing else changed: same patterns, same order, same rules. Identical behaviour, checked two ways: all 57 `tf-redact` tests pass unchanged (adversarial, leak-rate and correctness tests included), and a 6,351-line corpus gave byte-identical output before and after. The corpus is 1,816 inputs (hex, UUID, base64url tokens of 12 to 43 characters, JWT, bearer, vendor tokens, URLs with credentials, `name=value` pairs, multipart, cookies) through text, JSON body, URL, header, multipart and set-cookie paths, then `finalize`: 4,042 placeholders, 1,711 secrets. The corpus and profiling tests were temporary and are not committed. Threshold unchanged.
+
+### Priority 4: A13
+
+Criterion, baseline (`9b05183`, tag `perf-baseline-day1`) and method unchanged. Five release invocations, 2026-11-18, CPU 0 to 3% before, 18 other `chrome.exe` processes running:
+
+| Invocation | Baseline page load | Added (budget 10 ms) | Per API call (budget 2 ms) |
+|---|---|---|---|
+| 1 | 21.6 ms | **+10.6 ms** | +0.84 ms |
+| 2 | 19.9 ms | **+11.4 ms** | +0.80 ms |
+| 3 | 20.0 ms | **+12.4 ms** | +0.92 ms |
+| 4 | 19.5 ms | **+12.8 ms** | +0.90 ms |
+| 5 | 19.2 ms | **+12.2 ms** | +0.81 ms |
+
+**A13 stays OPEN: failed 5 of 5 on page load; per-call overhead within budget every time.** The restart helped: +10.6 to +12.8 ms against +16.7 to +20.5 ms on 2026-11-16. But the page load *without* a recorder is still 19 to 22 ms against 9.7 ms on Day 1, so the machine is still not in its Day 1 state, and these are not valid acceptance runs either way. Not done: running the tagged baseline commit again today, and finding out what slows the machine.
+
+### Tests on 2026-11-18
+
+`cargo test --workspace --no-fail-fast`, three runs:
+
+| Run | Passed | Failed | Ignored | Failure |
+|---|---|---|---|---|
+| 1 (code of `279bce1` without the twin-id fix) | 202 | 0 | 9 | — |
+| 2 (same code) | 201 | 1 | 9 | `reference_flow_replays_offline_and_is_verified` at line 278: the ambiguous-fixture defect above, fixed in `279bce1` |
+| **Final, at `279bce1`** | **202** | **0** | **9** | — |
+
+Final run by crate: `tf-capture` 65 passed, 0 failed, 5 ignored; `tf-redact` 57, 0, 0; `tf-cli` 15, 0, 3 (replay tests 7, 0, 1; the ignored ones are the reference application run and the two A13 measurements); `tf-codegen` 21; `tf-store` 19, 0, 1; `tf-analyze` 16; `tf-model` 6; `tf-verify` 3. The ignored tests are the timing-sensitive and long ones marked "run alone", as before. The two re-confirm measurements are gone with the code.
+
+Also run: the replay test file 5 times in a row (before the twin-id fix): 4 passed, 1 hit the ambiguous-fixture defect. The teardown test passed in all 5.
+
+Reference application, alone, at `279bce1` (`cargo test -p tf-cli --test replay independent_reference -- --ignored --nocapture`): 13 actions recorded, **4 verified and generated**, 12 fixtures expected, 0 served, 12 failed or unmatched, **0 connections to port 3001, 0 non-file requests to the frontend server**, replay `incomplete` (session `1795012470173-30880`). The same result as before, now the accepted one. Sign-in request: `ambiguous` between three actions, as before.
+
+Remaining failures in the final run: none. Not reproduced and not explained: the teardown failure of 2026-11-17 and the isolation failure of 2026-11-16 (above). Existing expectations changed: none. Changed tests: the teardown test now identifies processes properly and checks two more ways a replay can end; the ambiguous-fixture case uses the twin's real id instead of assuming the fixture count.
+
+### Can Day 5 be closed?
+
+**Not as complete.** Two of its goals are not met. The second application is recorded and diagnosed but not validated, and with option A it will not be on this design: 4 of 13, replay `incomplete`, so cross-origin replay is not validated. A13 is open. What remains is either decided (option A) or outside the code (the machine for A13). Whether Day 5 is closed with these as recorded limitations and open issues is your decision.
 
 ## Phase 1: second reference application
 
@@ -191,6 +310,8 @@ What the measurement also showed, true at every size: every re-check held (the t
 - **B. Re-confirm only where it is cheap, decided before the change.** When the resolver makes a check ahead (in its own task, outside every handler), it also times one query of the selector. The callback re-checks only entries whose query was well under the budget; every other entry is dropped as today. Safety rule unchanged, and the fallback is today's behaviour. Not measured: how well one timed query predicts the next. On 300 rows the same query varied from 1.1 to 2.0 ms, so a margin is needed and an occasional batch over 2 ms is possible. The cost on the reference application itself also needs measuring again with the cheaper shadow-root walk. It would go through the same steps: budget first, then measurement, then your approval.
 - **C. Change the budget.** That is your call. I do not recommend it without a reason beyond making the numbers pass.
 
+**Decided 2026-11-18: option A.** B and C are not authorised. The code was removed (`6da1ade`); see "Day 5 closure".
+
 Reproduce: `cargo test -p tf-capture --test reconfirm -- --ignored --nocapture --test-threads 1`.
 
 Full workspace suite afterwards: 200 passed, 2 failed, 11 ignored. One failure is the known `tf-redact` timing test. The other is new and unexplained: in `waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes`, one process of a stopped replay was still alive 500 ms after the stop. The test alone then passed 3 of 3. The replay stage runs no recorder code, so this change is an unlikely cause, but that is not proven. The test does not record which process it was; that is the first thing to add if it happens again.
@@ -251,7 +372,7 @@ Diagnostics show method, path, parameter names and resource type. Parameter valu
 
 ### One unexplained failure
 
-In one full workspace run, `reference_flow_replays_offline_and_is_verified` failed at its last isolation check (`replay.rs:278`: both counters must be 0 after the tampered replays). My output filter dropped the message, so I do not know which counter it was or what the request was.
+In one full workspace run, `reference_flow_replays_offline_and_is_verified` failed at its last isolation check (`replay.rs:278`: both counters must be 0 after the tampered replays). My output filter dropped the message, so I do not know which counter it was or what the request was. *(2026-11-18: possibly a different assertion; see "A second failure found under load" in the closure.)*
 
 - Not reproduced: 13 later runs of that test passed (alone, the replay file 8 times, all `tf-cli` tests 3 times, the final workspace run).
 - Tested and ruled out: a polling page slipping a request out during teardown (0 in 4 runs at one request per 3 ms).
@@ -342,17 +463,20 @@ Existing expectations changed: none. The Day 4 replay tests pass with the strict
 ## Known limitations
 
 1. Everything in DAY4.md still holds, except its limitation 2 (non-fetch API GETs), which is now narrowed to the gap described under Phase 2.
-2. Second application: recorded and diagnosed, **not validated**. 4 of 13 actions verified with the committed code; the fix waits for approval (architecture review above).
-3. The isolation check failed once without explanation.
+2. Second application: recorded and diagnosed, **not validated**. 4 of 13 actions verified; accepted as a limitation (option A, 2026-11-18). On pages that change the pressed element (Material UI and the like) most actions are `unresolved`.
+3. The isolation check failed once without explanation (2026-11-16); possibly a test defect since fixed, not proven. A teardown check failed once (2026-11-17); not reproduced, cause not established.
 4. SQLite is not used by the CLI and is slower than files.
-5. A13 open; the machine's state today makes timing results unusable.
-6. `reference/rwa` (about 1 GB with dependencies) is on disk, git-ignored, unused.
+5. A13 open; the machine is still slower than on Day 1 after a restart.
+6. `reference/rwa` (about 1 GB with dependencies) is on disk, git-ignored, used only by the ignored reference application test.
+7. `verify` ends a stuck replay with `taskkill /T`, which follows parent ids; the job object is the guarantee. A job of its own for the replay would be sounder (closure, Priority 1).
+8. Sign-in attribution on the reference application stays `ambiguous`; window size is not recorded.
 
 ## Needed from you
 
-1. After stage 1 (budget not met): option A, B or C in "Stage 1: result".
-2. A13 needs the machine back in its Day 1 state. A reboot is the first thing I would try.
-3. How a session in a database is named on the command line, before the CLI switches.
+1. Whether Day 5 is closed with the open items above recorded (it is not complete).
+2. A13: a restart did not bring the machine back to its Day 1 speed. Either find what slows it, or decide how A13 is to be judged on this machine; the criterion is unchanged until you decide.
+3. Whether `verify` should end a replay through a job object of its own instead of `taskkill /T` (not proven necessary).
+4. How a session in a database is named on the command line, before the CLI switches.
 
 ## Reproduce
 
@@ -362,6 +486,7 @@ cargo test -p tf-store
 cargo test -p tf-store --release storage_cost -- --ignored --nocapture
 cargo test -p tf-codegen the_storage_backend
 cargo test -p tf-cli --release --test perf budgets -- --ignored --nocapture
-cargo test -p tf-capture --test reconfirm -- --ignored --nocapture --test-threads 1
+cargo test -p tf-cli --test replay waits_are_bounded -- --nocapture
+cargo test -p tf-cli --test replay independent_reference -- --ignored --nocapture
 cargo test --workspace --no-fail-fast
 ```
