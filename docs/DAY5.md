@@ -2,7 +2,44 @@
 
 Date: 2026-11-16, continued 2026-11-17, closed out 2026-11-18 (see "Day 5 closure" below). Scope: cross-application validation, replay request policy, SQLite storage, A13.
 
-**Day 5 is not complete.** Three of its five phases are done; two did not reach their goal: the second application is not validated (option A accepts that), and A13 is open. State on 2026-11-18:
+## DAY 5: CLOSED — WITH OUTSTANDING VALIDATION ITEMS
+
+Closed as an engineering milestone by the user's decision of 2026-11-18, at commit `f9451f6`.
+
+- **Day 5 implementation and stability work: closed.**
+- **Outstanding validation and environmental issues: carried forward as open items** (list below). Day 5 did **not** satisfy every original acceptance criterion: the second application is not validated, cross-origin replay is not validated, and A13 is not accepted.
+
+### Completed and closed
+
+- Re-confirm on change removed (`6da1ade`); option A is the standing locator decision; the existing conservative verification (A30) is kept unchanged.
+- Redaction speed fixed (`fa70fda`): output unchanged, the 5 s threshold unchanged, the timing test passes.
+- Replay process management investigated as far as the evidence allows; tests now name a Windows process by id plus creation time; normal-end and forced-termination checks added (`279bce1`).
+- The replay test that depended on the fixture count corrected (`279bce1`).
+- Full workspace suite at `279bce1`: 202 passed, 0 failed, 9 ignored. Documentation and ledger: `f9451f6`.
+
+### Carried forward (open, not resolved)
+
+| | Item | State |
+|---|---|---|
+| A | Independent reference application | 4 of 13 locators verified, 9 actions `unresolved`. Accepted under option A. **Not validated** as a supported end-to-end workflow |
+| B | Cross-origin replay | **Not validated.** The first application's results do not show it is supported |
+| C | A13 performance | **OPEN.** Page load +10.6 to +12.8 ms against +10 ms (median), per call +0.80 to +0.92 ms against +2 ms; the machine's own page load is about twice Day 1's even without the recorder; no valid acceptance run. Baseline `9b05183`, thresholds and method unchanged |
+| D | Replay process-tree failure of 2026-11-17 | Not reproduced. Id reuse is the likely explanation; the cause cannot be established and is **not** claimed fixed. Separate future investigation: `taskkill /T` follows parent ids. No job-object redesign without an architecture and security review and your approval |
+| E | Other | Sign-in request attribution stays `ambiguous`. Browser viewport size is not recorded. Two one-off failures stay unexplained (isolation check 2026-11-16; teardown 2026-11-17) |
+
+### Standing decisions
+
+1. Option A is the standing locator decision.
+2. Never generate a wrong locator to improve verification figures.
+3. Do not reintroduce re-confirm on change unless explicitly asked.
+4. Do not relax the 2 ms budget.
+5. Do not change A13's thresholds or baseline.
+6. Do not claim capabilities that are not validated.
+7. Keep the evidence of failed experiments and unresolved issues.
+
+### Phase states on 2026-11-18
+
+Three of the five phases reached their goal; two did not:
 
 | Phase | State |
 |---|---|
@@ -144,6 +181,8 @@ Reference application, alone, at `279bce1` (`cargo test -p tf-cli --test replay 
 Remaining failures in the final run: none. Not reproduced and not explained: the teardown failure of 2026-11-17 and the isolation failure of 2026-11-16 (above). Existing expectations changed: none. Changed tests: the teardown test now identifies processes properly and checks two more ways a replay can end; the ambiguous-fixture case uses the twin's real id instead of assuming the fixture count.
 
 ### Can Day 5 be closed?
+
+*(2026-11-18, later: closed as an engineering milestone with outstanding validation items, by the user's decision; see the top of this report.)*
 
 **Not as complete.** Two of its goals are not met. The second application is recorded and diagnosed but not validated, and with option A it will not be on this design: 4 of 13, replay `incomplete`, so cross-origin replay is not validated. A13 is open. What remains is either decided (option A) or outside the code (the machine for A13). Whether Day 5 is closed with these as recorded limitations and open issues is your decision.
 
@@ -473,9 +512,9 @@ Existing expectations changed: none. The Day 4 replay tests pass with the strict
 
 ## Needed from you
 
-1. Whether Day 5 is closed with the open items above recorded (it is not complete).
+1. ~~Whether Day 5 is closed~~ Decided 2026-11-18: closed with outstanding validation items.
 2. A13: a restart did not bring the machine back to its Day 1 speed. Either find what slows it, or decide how A13 is to be judged on this machine; the criterion is unchanged until you decide.
-3. Whether `verify` should end a replay through a job object of its own instead of `taskkill /T` (not proven necessary).
+3. Whether `verify` should end a replay through a job object of its own instead of `taskkill /T` (not proven necessary; needs an architecture and security review first).
 4. How a session in a database is named on the command line, before the CLI switches.
 
 ## Reproduce
