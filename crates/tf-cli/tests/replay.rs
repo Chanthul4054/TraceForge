@@ -868,6 +868,45 @@ async fn independent_reference_application() {
 
     let (code, text, r) = verify(&project, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
     println!("=== verify (exit {code}) ===\n{text}\n=== traceforge-replay.json ===\n{}", serde_json::to_string_pretty(&r).unwrap());
+
+    // ── Day 6 diagnostic, NOT TraceForge output: the generated test with each step TraceForge could not generate
+    // written by hand, as a person finishing the test would, using the selectors this test drove the recording
+    // with and no recorded-element evidence (target null). The steps TraceForge did generate stay exactly as
+    // generated. Run through `traceforge verify` with the API still stopped, it shows what the recorded fixtures do
+    // once every step can run: request matching and the frontend environment, apart from locator verification. ──
+    let diag_dir = copy_project(&project, "handwritten-steps");
+    let generated = std::fs::read_to_string(project.join("flow.spec.ts")).unwrap();
+    let waits = |step: u64| -> Vec<u64> { gen["fixtures"].as_array().unwrap().iter().filter(|f| f["step"] == step && f["waited_for"] == true).map(|f| f["id"].as_u64().unwrap()).collect() };
+    let script = [("fill", "#username", "Heath93"), ("fill", "#password", "s3cret"), ("click", "[data-test=signin-submit]", ""), ("click", "[data-test=sidenav-bankaccounts]", ""),
+        ("click", "[data-test=bankaccount-new]", ""), ("fill", "#bankaccount-bankName-input", "TraceForge Bank"), ("fill", "#bankaccount-routingNumber-input", "987654321"),
+        ("fill", "#bankaccount-accountNumber-input", "123456789"), ("click", "[data-test=bankaccount-submit]", ""), ("click", "[data-test=sidenav-home]", ""),
+        ("click", "[data-test=nav-personal-tab]", ""), ("click", "[data-test=nav-top-notifications-link]", ""), ("click", "[data-test^=notification-mark-read]", "")];
+    assert_eq!(script.len(), actions.len(), "one hand-written step per recorded action");
+    let (mut spec, mut step, mut written) = (String::new(), 0usize, vec![]);
+    for line in generated.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("await test.step(\"") { step = rest.split(' ').next().unwrap().parse().unwrap_or(0); }
+        if let Some(rest) = line.trim_start().strip_prefix("notGenerated(") {
+            let (act, sel, value) = script[step - 1];
+            let call = if act == "fill" { format!("fill({})", serde_json::to_string(value).unwrap()) } else { "click()".into() };
+            let record = rest.split(',').next().unwrap();
+            spec += &format!("    await tf.step({{ step: {step}, record: {record}, waits: {:?} }}, page.locator({}), el => el.{call}, null); // hand-written\n", waits(step as u64), serde_json::to_string(sel).unwrap());
+            written.push(step);
+        } else {
+            spec += line;
+            spec += "\n";
+        }
+    }
+    println!("=== diagnostic: steps written by hand {written:?}; the others as generated ===");
+    std::fs::write(diag_dir.join("flow.spec.ts"), &spec).unwrap();
+    let (dcode, dtext, d) = verify(&diag_dir, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
+    let ids = |v: &Value| v.as_array().map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().or_else(|| x["fixture"].as_u64())).collect::<Vec<_>>());
+    println!("=== diagnostic replay, unresolved steps written by hand (exit {dcode}) ===\n{dtext}\nserved fixtures {:?} of {}; missing {:?}; unexpected requests {}; timeouts {}; failures {}",
+        ids(&d["served_fixtures"]), gen["fixtures"].as_array().map_or(0, Vec::len), ids(&d["missing_fixtures"]), d["unexpected_requests"], d["timeouts"], strings(&d["failures"]));
+    // With every step able to run, every recorded call is made and answered from the recording, nothing else is asked
+    // for, and the steps TraceForge generated still prove their targets are the recorded elements.
+    assert_eq!(ids(&d["served_fixtures"]).len(), gen["fixtures"].as_array().unwrap().len(), "every fixture served: missing {:?}, unexpected {}", ids(&d["missing_fixtures"]), d["unexpected_requests"]);
+    assert!(d["unexpected_requests"].as_array().unwrap().is_empty() && d["failures"].as_array().unwrap().is_empty() && d["timeouts"].as_array().unwrap().is_empty(), "{}", dtext);
+    assert!(dtext.contains(&format!("{n} of {n} executed targets proven to be the recorded element", n = gen["generated_actions"].as_array().map_or(0, Vec::len))), "{dtext}");
     let after = frontend_hits();
     let count = |v: &Value, k: &str| v[k].as_array().map_or(0, Vec::len);
     println!("=== run summary ===\nsession {} | recorded actions {} | generated actions {} | expected requests {} | fixtures served {} | failed or unmatched requests {} | connections to port 3001 {} | requests to the file server that were not files or pages {} | status {}",
