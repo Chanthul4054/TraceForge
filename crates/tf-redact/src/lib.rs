@@ -12,6 +12,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tf_model::{Action, Event, Exchange, Headers, Locator, Resolution};
 
 /// A serialized record that has passed the redactor. The field is private: there is no other constructor.
@@ -97,12 +98,14 @@ pub struct Redactor {
     /// (rebuilding per secret is quadratic) is expensive.
     matcher: Option<AhoCorasick>,
     indexed: usize,
-    key_re: Regex,
-    token_res: Vec<Regex>,
-    param_re: Regex,
-    userinfo_re: Regex,
-    multipart_re: Regex,
-    opaque_re: Regex,
+    // Shared, never cloned: a cloned `Regex` starts with empty search caches and rebuilds them on first use, which
+    // per string of a body was 95% of the time on a body of 5,000 tokens. `text_rules` takes these by `Arc`.
+    key_re: Arc<Regex>,
+    token_res: Vec<Arc<Regex>>,
+    param_re: Arc<Regex>,
+    userinfo_re: Arc<Regex>,
+    multipart_re: Arc<Regex>,
+    opaque_re: Arc<Regex>,
 }
 
 impl Default for Redactor {
@@ -113,7 +116,7 @@ impl Default for Redactor {
 
 impl Redactor {
     pub fn new() -> Self {
-        let r = |s: &str| Regex::new(s).unwrap();
+        let r = |s: &str| Arc::new(Regex::new(s).unwrap());
         Redactor {
             ids: HashMap::new(),
             known: Vec::new(),
@@ -706,4 +709,5 @@ mod tests {
     #[test] fn hex_encoded_copy_of_known_secret_is_caught() { let mut r = learned(); let hex: String = S.bytes().map(|b| format!("{b:02x}")).collect(); assert!(!r.text(&hex).contains(&hex)); }
     #[test] fn gap_short_secret_echoed_elsewhere() { let mut r = Redactor::new(); r.body("", r#"{"pin":"4921"}"#); assert!(r.text("your pin 4921").contains("4921")); }
     #[test] fn gap_unlabelled_token_shorter_than_20() { let mut r = Redactor::new(); assert!(r.text("code Xk9mQ2vL7pR4 end").contains("Xk9mQ2vL7pR4")); }
+
 }
