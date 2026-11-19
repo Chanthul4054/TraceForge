@@ -756,3 +756,32 @@ fn t18_a_step_that_was_not_generated_shows_what_was_recorded() {
     assert_eq!(g.report.blocked_actions.len(), 5);
     playwright_accepts(&g, "t18");
 }
+
+/// Day 7, found on the reference application: a search box asks the API on every change, a person typed in two
+/// parts, and the recorder holds one fill. Replay types the value once, so the first recorded search is never
+/// made. No step waits on it (its cause is ambiguous), so only the end of the replay can notice: it must report
+/// it, by name, and must not report a background poll the page may or may not repeat.
+#[test]
+fn t19_a_recorded_call_that_no_step_waits_on_and_replay_never_makes_is_reported() {
+    let mut b = B::new();
+    let open = b.act(ActionKind::Click, "New", None);
+    let search = b.act(ActionKind::Fill, "Search", Some("Darrel"));
+    let either = || Attribution::Ambiguous { candidates: vec![Candidate { action_seq: open, score: 0.5 }, Candidate { action_seq: search, score: 0.5 }] };
+    let first = b.api("GET", "/api/users/search?q=Da", None, r#"[{"name":"Darrel"},{"name":"Dina"}]"#, either());
+    b.api("GET", "/api/users/search?q=Darrel", None, r#"[{"name":"Darrel"}]"#, either());
+    b.api("GET", "/api/poll", None, "{}", Attribution::Background);
+    let g = gen(&b.end());
+    assert_eq!(fixtures(&g).iter().map(|f| (f["url"].as_str().unwrap(), f["required"].as_bool().unwrap(), f["step"].is_null())).collect::<Vec<_>>(),
+        [("/api/users/search?q=Da", true, true), ("/api/users/search?q=Darrel", true, true), ("/api/poll", false, true)], "required, and no step waits on either search");
+    let get = |q: &str| json!({"method": "GET", "url": format!("{ORIGIN}/api/users/search?q={q}")});
+
+    // As the generated fill replays it: one search, for the whole value.
+    let out = drive(&g, "t19-once", json!([get("Darrel")]));
+    assert_eq!(out["got"][0]["body"], r#"[{"name":"Darrel"}]"#, "the call that is made is answered as recorded");
+    assert_eq!((&out["problems"], &out["served"]), (&json!([]), &json!([2])), "nothing is wrong while it runs");
+    assert_eq!(out["finished"], json!([format!("recorded call 1 (GET /api/users/search?q=Da, record {first}) was never made in replay")]), "the end names the call that was never made, and only that one");
+
+    // As the person typed it: both searches, and nothing is reported.
+    let out = drive(&g, "t19-both", json!([get("Da"), get("Darrel")]));
+    assert_eq!((&out["problems"], &out["finished"], &out["served"]), (&json!([]), &json!([]), &json!([1, 2])));
+}

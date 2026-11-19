@@ -26,6 +26,9 @@ for (const r of JSON.parse(readFileSync(join(dir, 'requests.json'), 'utf8'))) {
 }
 const ms = performance.now() - began, problems = [...tf.problems], served = [];
 const log = existsSync(process.env.TF_REPLAY_LOG) ? readFileSync(process.env.TF_REPLAY_LOG, 'utf8').trim().split(/\n/).map(l => JSON.parse(l)) : [];
+// The end of the replay, as the generated test ends it: what only that reports, once nothing more will be asked for.
+await tf.finish(50);
+const finished = tf.problems.slice(problems.length);
 await Promise.all(fixtures.map(f => tf.served(f.id, 1).then(() => served.push(f.id), () => {}))); // probing: not part of what is reported
 served.sort((a, b) => a - b);
-console.log(JSON.stringify({ got, problems, served, log, ms }));
+console.log(JSON.stringify({ got, problems, served, log, ms, finished }));
