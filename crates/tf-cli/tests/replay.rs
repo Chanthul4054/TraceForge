@@ -608,6 +608,7 @@ async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
     assert!(seen.iter().any(|p| p.role == "browser"), "the browser was seen while the replay ran: {seen:#?}");
     assert!(alive.is_empty(), "left running after a replay that ended by itself: {alive:#?}");
     assert!(code == 1 && started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
+    assert!(!strings(&r["warnings"]).contains("still running after Playwright had exited") && r["timing_ms"]["stop"].is_null(), "nothing of the replay outlived its runner: {}", r["warnings"]);
     assert_eq!((&r["status"], &r["timeouts"][0]["the_page_made_the_call"], &r["failed_actions"][0]["kind"]), (&json!("failed"), &json!(false), &json!("answer_timeout")));
     assert!(strings(&r["failures"]).contains("was not answered within 1200 ms: the page never made it"), "{}", r["failures"]);
 
@@ -627,6 +628,11 @@ async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
     let r = json_file(&project.join("traceforge-replay.json"));
     assert_eq!((&r["status"], &r["replay_verified"]), (&json!("incomplete"), &json!(false)));
     assert!(strings(&r["gaps"]).contains("did not finish within 6 s and was stopped") && r["timeouts"].as_array().unwrap().len() >= 2, "{}", serde_json::to_string_pretty(&r).unwrap());
+    // Stopped by ending the replay's job object, and confirmed: no process of it left, each one waited for.
+    let stop_ms = r["timing_ms"]["stop"].as_u64().unwrap_or_else(|| panic!("the stop was not confirmed: {}", serde_json::to_string_pretty(&r).unwrap()));
+    assert!(r["timeouts"].as_array().unwrap().iter().any(|t| t["what"] == format!("the whole replay did not finish within 6 s; its job object was ended, and none of its processes was left {stop_ms} ms later")), "{}", r["timeouts"]);
+    assert!(stop_ms < 10_000 && r["failures"].as_array().unwrap().is_empty(), "{stop_ms} ms; {}", r["failures"]);
+    println!("stopped by its job object: none of its processes left after {stop_ms} ms");
     assert!(tree.len() >= 3, "node, its worker and the browser were running: {tree:?}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (alive, reused) = still_running(&tree);

@@ -41,7 +41,7 @@ pub struct Options {
     pub base: Option<String>,
     /// A `node_modules` directory holding `@playwright/test`. Default: the project's own.
     pub modules: Option<PathBuf>,
-    /// The whole run is stopped, process tree and all, after this long.
+    /// The whole run is stopped, every process of it, after this long.
     pub timeout: Duration,
     pub allow_recovered: bool,
     /// Extra environment for the test process (`TF_STEP_TIMEOUT_MS`, `TF_SECRET_STEP_n`).
@@ -58,8 +58,14 @@ impl Default for Options {
 pub struct Run {
     pub base: String,
     pub playwright: String,
-    /// The run exceeded `Options::timeout` and its process tree was killed.
+    /// The run exceeded `Options::timeout` and its job object was ended.
     pub killed_after: Option<Duration>,
+    /// How long ending the replay's job took until none of its processes was left.
+    pub stop_ms: Option<u64>,
+    /// Processes of the replay still running after the runner had exited, which were then ended.
+    pub left_running: usize,
+    /// The replay's processes could not be confirmed stopped: what is known about them. A failure.
+    pub not_stopped: Option<String>,
     /// Playwright's own verdict on the test: `passed`, `failed`, `timedOut`... `None` when it reported nothing.
     pub outcome: Option<String>,
     pub errors: Vec<String>,
@@ -116,7 +122,7 @@ fn empty(gen: &Value, run: &Run, status: Status) -> Report {
         playwright_version: run.playwright.clone(), base_url: run.base.clone(), blocked_reasons: vec![], executed_actions: vec![], verified_actions: vec![], failed_actions: vec![],
         missing_actions: vec![], expected_requests: vec![], matched_requests: vec![], served_fixtures: vec![], missing_fixtures: vec![], unexpected_requests: vec![],
         external_requests: Value::Null, locator_failures: vec![], timeouts: vec![], documents: Value::Null, warnings: vec![], failures: vec![], gaps: vec![], evidence: vec![],
-        checks: Value::Null, timing_ms: json!({"startup": run.startup_ms, "execution": run.execution_ms, "total": run.total_ms}),
+        checks: Value::Null, timing_ms: json!({"startup": run.startup_ms, "execution": run.execution_ms, "stop": run.stop_ms, "total": run.total_ms}),
     }
 }
 
@@ -298,7 +304,12 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
 
     // Playwright's own verdict. A failure nothing above explains is a failure, not a gap.
     if let Some(after) = run.killed_after {
-        r.timeouts.push(json!({"what": format!("the whole replay did not finish within {} s; its processes were stopped", after.as_secs())}));
+        let stopped = match (run.stop_ms, &run.not_stopped) {
+            (Some(ms), _) => format!("its job object was ended, and none of its processes was left {ms} ms later"),
+            (None, Some(_)) => "its job object was ended, but its processes could not be confirmed stopped".to_string(),
+            (None, None) => "its processes were stopped".to_string(),
+        };
+        r.timeouts.push(json!({"what": format!("the whole replay did not finish within {} s; {stopped}", after.as_secs())}));
         gaps.push(format!("the replay did not finish within {} s and was stopped", after.as_secs()));
     } else if run.outcome.as_deref() != Some("passed") {
         if run.outcome.as_deref() == Some("timedOut") {
@@ -309,6 +320,13 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
         }
     } else if !ended {
         gaps.push("the test passed without reaching its final check".into());
+    }
+
+    if run.left_running > 0 {
+        warnings.push(format!("{} process(es) of the replay were still running after Playwright had exited; they were ended with the replay's job object", run.left_running));
+    }
+    if let Some(e) = &run.not_stopped {
+        failures.push(e.clone());
     }
 
     let (steps, calls) = (generated.len() + list(gen, "blocked_actions").len() + list(gen, "unsupported_interactions").len(), r.expected_requests.len());
@@ -430,7 +448,7 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         let (log, finished) = execute(project, &cli, &modules, opts, &mut run);
         run.total_ms = started.elapsed().as_millis() as u64;
         let mut r = judge(&gen, &log, &run);
-        r.timing_ms = json!({"startup": run.startup_ms, "execution": run.execution_ms, "total": run.total_ms});
+        r.timing_ms = json!({"startup": run.startup_ms, "execution": run.execution_ms, "stop": run.stop_ms, "total": run.total_ms});
         if !finished && r.status == Status::Passed { // cannot happen: `judge` treats a killed run as a gap
             r.status = Status::Incomplete;
             r.replay_verified = false;
@@ -454,7 +472,14 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
     report
 }
 
-/// Spawn Playwright, wait within the limit, kill the whole tree if it is exceeded. Returns the helper's log.
+/// How long the replay's processes may take to be gone once its job has been ended.
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+/// How long the replay's other processes may take to exit after the runner has. Playwright closes its browser
+/// before node exits, so normally nothing is left by then.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// Run Playwright in a job object of its own (see `job`), wait within the limit, end the job if it is exceeded.
+/// Returns the helper's log, read once no process of the replay is left.
 fn execute(project: &Path, cli: &Path, modules: &Path, opts: &Options, run: &mut Run) -> (Vec<Value>, bool) {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     // Outside the project: Playwright's failure artefacts (page snapshots) can hold what was typed into fields.
@@ -462,16 +487,19 @@ fn execute(project: &Path, cli: &Path, modules: &Path, opts: &Options, run: &mut
     let _ = std::fs::create_dir_all(&tmp);
     let (log_path, out_path, err_path) = (tmp.join("log.ndjson"), tmp.join("out.json"), tmp.join("err.txt"));
     let spawned = (|| {
+        let job = job::Job::new()?;
         let mut c = Command::new("node");
         c.arg(cli).args(["test", "--reporter=json", "--output"]).arg(tmp.join("results")).current_dir(project)
             .env("TF_REPLAY_LOG", &log_path).env("TF_BASE", &run.base).env("NODE_PATH", modules).envs(opts.env.iter().cloned())
             .stdin(Stdio::null()).stdout(std::fs::File::create(&out_path)?).stderr(std::fs::File::create(&err_path)?);
-        c.spawn()
+        // In the job before it runs; never started outside it.
+        let child = job::start_in(&job, &mut c)?;
+        Ok::<_, std::io::Error>((job, child))
     })();
-    let mut child = match spawned {
-        Ok(c) => c,
+    let (job, mut child) = match spawned {
+        Ok(started) => started,
         Err(e) => {
-            run.errors.push(format!("node could not be started: {e}"));
+            run.errors.push(format!("node could not be started inside the replay's own job object: {e}"));
             let _ = std::fs::remove_dir_all(&tmp);
             return (vec![], false);
         }
@@ -481,16 +509,26 @@ fn execute(project: &Path, cli: &Path, modules: &Path, opts: &Options, run: &mut
         match child.try_wait() {
             Ok(Some(_)) => break true,
             Ok(None) if began.elapsed() < opts.timeout => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                // The browser is a grandchild: the whole tree goes, not only node.
-                let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-                let _ = child.kill();
-                let _ = child.wait();
-                run.killed_after = Some(opts.timeout);
-                break false;
-            }
+            _ => break false,
         }
     };
+    // Every process of the replay is in `job`, and nothing else is: it is stopped by ending the job, never by
+    // following parent process ids (Windows reuses them).
+    if !finished {
+        run.killed_after = Some(opts.timeout);
+        match job.stop(STOP_LIMIT) {
+            Ok(took) => run.stop_ms = Some(took.as_millis() as u64),
+            Err(e) => run.not_stopped = Some(e),
+        }
+    } else if !job.wait_empty(LINGER).unwrap_or(false) {
+        run.left_running = job.active_processes().unwrap_or(0) as usize;
+        if let Err(e) = job.stop(STOP_LIMIT) {
+            run.not_stopped = Some(e);
+        }
+    }
+    // Kill-on-close: whatever happened above, nothing of the replay outlives this.
+    drop(job);
+    drop(child);
     let read = |p: &Path| { let mut s = String::new(); let _ = std::fs::File::open(p).and_then(|mut f| f.read_to_string(&mut s)); s };
     let log: Vec<Value> = read(&log_path).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     if let Ok(v) = serde_json::from_str::<Value>(&read(&out_path)) {
@@ -530,6 +568,27 @@ mod tests {
     }
 
     #[test]
+    fn how_the_replay_was_stopped_is_reported() {
+        let mut run = ran("passed");
+        run.left_running = 2;
+        let r = judge(&gen(), &good_log(), &run);
+        assert_eq!(r.status, Status::Passed, "processes ended after the runner had exited do not change the verdict: {:?}", r.failures);
+        assert!(r.warnings.contains(&"2 process(es) of the replay were still running after Playwright had exited; they were ended with the replay's job object".to_string()), "{:?}", r.warnings);
+
+        let mut log = good_log();
+        log.truncate(4);
+        let run = Run { outcome: None, killed_after: Some(Duration::from_secs(6)), stop_ms: Some(42), ..ran("passed") };
+        let r = judge(&gen(), &log, &run);
+        let whole = |r: &Report| r.timeouts.iter().find(|t| t["what"].as_str().unwrap_or("").starts_with("the whole replay")).map(|t| t["what"].clone());
+        assert_eq!(whole(&r), Some(json!("the whole replay did not finish within 6 s; its job object was ended, and none of its processes was left 42 ms later")), "{:?}", r.timeouts);
+        let run = Run { not_stopped: Some("the replay's processes could not be confirmed stopped: 1 still running 10000 ms after its job was ended (process ids [7])".into()), stop_ms: None, ..run };
+        let r = judge(&gen(), &log, &run);
+        assert_eq!(r.status, Status::Failed);
+        assert_eq!(whole(&r), Some(json!("the whole replay did not finish within 6 s; its job object was ended, but its processes could not be confirmed stopped")), "{:?}", r.timeouts);
+        assert!(r.failures.iter().any(|f| f.contains("process ids [7]")), "the diagnosis is kept: {:?}", r.failures);
+    }
+
+    #[test]
     fn blocked_requests_to_other_origins_are_counted_the_same_way_in_warning_and_evidence() {
         let mut log = good_log();
         for _ in 0..3 { log.insert(2, json!({"t": "request", "outcome": "blocked_origin", "method": "GET", "url": "https://cdn.test/avatar.svg?seed=x", "type": "image"})); }
@@ -561,6 +620,8 @@ mod tests {
             ("the final check was not reached", Box::new(|_, l, _| { l.pop(); }), Status::Incomplete),
             ("Playwright failed for a reason of its own", Box::new(|_, _, r| { r.outcome = Some("failed".into()); r.errors = vec!["Error: browser closed".into()]; }), Status::Failed),
             ("the run was killed", Box::new(|_, l, r| { l.truncate(4); r.outcome = None; r.killed_after = Some(Duration::from_secs(5)); }), Status::Incomplete),
+            ("the run was killed and its processes could not be confirmed stopped", Box::new(|_, l, r| { l.truncate(4); r.outcome = None; r.killed_after = Some(Duration::from_secs(5)); r.not_stopped = Some("the replay's processes could not be confirmed stopped: 1 still running".into()); }), Status::Failed),
+            ("processes left after a passing run could not be confirmed stopped", Box::new(|_, _, r| { r.left_running = 1; r.not_stopped = Some("the replay's processes could not be confirmed stopped: 1 still running".into()); }), Status::Failed),
             ("a recovered session", Box::new(|g, _, _| g["session"]["trust"] = json!("recovered")), Status::Incomplete),
             ("generation said incomplete", Box::new(|g, _, _| g["coverage"] = json!("incomplete")), Status::Incomplete),
             ("a cross-origin frame", Box::new(|g, _, _| g["warnings"] = json!([{"seq": 7, "what": "cross_origin_frame", "reason": "http://other"}])), Status::Incomplete),
