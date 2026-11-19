@@ -541,3 +541,21 @@ fn when_the_process_holding_the_job_is_killed_its_replay_goes_with_it() {
     assert!(!marker.exists(), "the suspended runner never ran");
 }
 
+
+/// Property 6, alone. The job's only handle is closed without the job being ended first: kill-on-close ends every
+/// process still in it. (In test C the holder's death closes the outer job too, so it cannot tell the two apart.)
+#[test]
+fn closing_the_job_ends_what_is_left_in_it() {
+    let _g = lock();
+    let job = Job::new().unwrap();
+    let mut runner = Kid(job::start_in(&job, &mut tree(3, 0)).unwrap());
+    let out = reader(runner.0.stdout.take().unwrap());
+    let procs: Vec<Proc> = pids_of(&lines(&out, "pid ", 3)).into_iter().map(Proc::open).collect();
+    assert!(procs.iter().all(|p| job.contains(p).unwrap()), "all three levels are in the job");
+    let t0 = Instant::now();
+    drop(job);
+    for p in &procs {
+        assert!(p.exited_within(5000), "process {} still running after its job was closed", p.1);
+    }
+    println!("job closed without being ended: its {} processes were gone within {} ms", procs.len(), t0.elapsed().as_millis());
+}
