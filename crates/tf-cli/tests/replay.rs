@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tf_capture::browser::chrome_path;
 use tf_capture::testkit::{seeds, temp_root, Page, Server};
 use tf_model::*;
@@ -651,6 +651,75 @@ async fn waits_are_bounded_and_a_stuck_replay_is_stopped_with_its_processes() {
     for bad in [vec!["verify"], vec!["verify", &p, "--timeout", "soon"], vec!["verify", &p, "--frobnicate"], vec!["verify", &p, "extra"]] {
         assert_eq!(traceforge(&bad, &[]).0, 2, "{bad:?}");
     }
+}
+
+/// What a replay's process lifecycle costs, and whether repeating it leaks (WINDOWS-JOB-OBJECT.md): normal
+/// replays and replays stopped at their time limit, through the library in this process, so that this process's
+/// handle count and private memory show what is not given back, and no process of any replay may be left.
+/// `cargo test -p tf-cli --test replay replay_process_lifecycle_cost -- --ignored --nocapture --exact`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "timings and this process's handle count; run alone"]
+async fn replay_process_lifecycle_cost() {
+    const NORMAL: usize = 10;
+    const STOPPED: usize = 5;
+    let backend = Server::start_in(4600, false, &frontend("replay-cost-v1", PANEL));
+    let session = record_flow("replay-cost", &backend, |p| async move {
+        p.click_like_a_user("#save").await;
+        p.wait_for(&format!("{OUT}.includes('youSent')")).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    })
+    .await;
+    drop(backend);
+    let (code, text, project) = generate(&session, &[]);
+    assert!(code == 0, "{text}");
+    let files = Server::start_in(4601, true, &frontend("replay-cost-files", PANEL));
+    let gone = Server::start_in(4602, true, &frontend("replay-cost-gone", &PANEL.replace(r#"<button id="save">Save</button>"#, "")));
+    let me = std::process::id();
+    let usage = || -> (i64, i64) {
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", &format!("$p = Get-Process -Id {me}; \"$($p.HandleCount) $($p.PrivateMemorySize64)\"")]).output().unwrap();
+        let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut f = t.split(' ').map(|x| x.parse::<i64>().unwrap());
+        (f.next().unwrap(), f.next().unwrap())
+    };
+    let opts = |base: &str, timeout: u64, env: &[(&str, &str)]| tf_verify::Options { base: Some(base.to_string()), modules: Some(modules()), timeout: Duration::from_secs(timeout), allow_recovered: false, env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+    let epoch = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+    let replay_processes = || descendants(me).0.into_iter().filter(|p| p.role.starts_with("browser") || p.role == "node: Playwright runner" || p.role.contains("workerProcessEntry")).collect::<Vec<_>>();
+
+    // One of each first: the first replay of a process pays for loading what the later ones reuse.
+    assert_eq!(tf_verify::verify(&project, &opts(&files.url(), 120, &[])).status, tf_verify::Status::Passed);
+    let (h0, m0) = usage();
+    let (mut startup, mut shutdown, mut total) = (vec![], vec![], vec![]);
+    for _ in 0..NORMAL {
+        let t0 = epoch();
+        let r = tf_verify::verify(&project, &opts(&files.url(), 120, &[]));
+        let t1 = epoch();
+        assert_eq!(r.status, tf_verify::Status::Passed, "{:?}", r.failures);
+        let (s, e) = (r.timing_ms["startup"].as_i64().unwrap(), r.timing_ms["execution"].as_i64().unwrap());
+        startup.push(s);
+        shutdown.push(t1 - t0 - s - e); // from the test's last event to verify() returning: the runner, its browser and the wait for them
+        total.push(t1 - t0);
+    }
+    let (h1, m1) = usage();
+    let mut stop = vec![];
+    for _ in 0..STOPPED {
+        let t0 = Instant::now();
+        let r = tf_verify::verify(&project, &opts(&gone.url(), 6, &[("TF_STEP_TIMEOUT_MS", "600000")]));
+        stop.push(t0.elapsed().as_millis() as i64 - 6000); // from the time limit to verify() returning
+        assert_eq!(r.status, tf_verify::Status::Incomplete, "{:?}", r.gaps);
+        assert!(r.timeouts.iter().any(|t| t["what"].as_str().unwrap_or("").contains("did not finish within 6 s")), "{:?}", r.timeouts);
+    }
+    let (h2, m2) = usage();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left = replay_processes();
+    let med = |v: &mut Vec<i64>| { v.sort(); v[v.len() / 2] };
+    let range = |v: &[i64]| format!("{} to {}", v.iter().min().unwrap(), v.iter().max().unwrap());
+    println!("normal replays ({NORMAL}): startup median {} ms ({}); shutdown median {} ms ({}); total median {} ms", med(&mut startup), range(&startup), med(&mut shutdown), range(&shutdown), med(&mut total));
+    println!("stopped replays ({STOPPED}): from the time limit to verify() returning, median {} ms ({})", med(&mut stop), range(&stop));
+    println!("this process: handles {h0} -> {h1} after {NORMAL} normal -> {h2} after {STOPPED} stopped; private memory {} -> {} -> {} MB", m0 >> 20, m1 >> 20, m2 >> 20);
+    println!("replay processes left: {left:?}");
+    assert!(left.is_empty(), "replay processes left running: {left:#?}");
+    // A handle kept per replay would add at least one per run.
+    assert!(h1 - h0 < NORMAL as i64 && h2 - h1 < STOPPED as i64, "handles grew per replay: {h0} -> {h1} -> {h2}");
 }
 
 /// Day 5: the ways a page can talk to a server other than fetch/XHR. One recording, then the page tries each
