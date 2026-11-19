@@ -7,6 +7,8 @@
 //! * `passed` needs every check to have run and held. Anything checked and wrong is `failed`; anything that
 //!   could not be checked is `incomplete`. An unexplained Playwright failure is never rounded up.
 //! * Nothing here talks to a network. Playwright must already be installed; it is never downloaded.
+pub mod job;
+
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::Read;

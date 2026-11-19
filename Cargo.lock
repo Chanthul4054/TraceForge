@@ -390,6 +390,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tf-capture",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
