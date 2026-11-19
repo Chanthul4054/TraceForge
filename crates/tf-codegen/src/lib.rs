@@ -210,6 +210,23 @@ fn call(a: &Action, step: usize) -> Result<(String, String), String> {
     }
 }
 
+/// What the recording holds about an action a person has to write by hand: what was done, to which element, with
+/// which value. A description, never a locator, and never a secret. One line: recorded parts are string literals
+/// (`js`), and every line break left (in the tag, which the page names) is escaped, so nothing ends the comment.
+fn recorded(a: &Action, step: usize) -> String {
+    let el = a.target.as_ref().map_or_else(|| "an element the recorder did not describe".to_string(), |t| {
+        let attrs: String = t.attrs.iter().map(|(k, v)| format!(" {k}={}", js(v))).collect();
+        let text = if t.text.is_empty() { String::new() } else { format!(" with text {}", js(&t.text)) };
+        format!("<{}{attrs}>{text}", t.tag)
+    });
+    let value = match (a.secret, a.value.as_deref()) {
+        (true, _) => format!(", typing the secret from TF_SECRET_STEP_{step} (never recorded)"),
+        (false, Some(v)) => format!(", value {}", js(v)),
+        (false, None) => String::new(),
+    };
+    format!("{} {el}{value}", kind(a.action)).replace('\r', "\\r").replace('\n', "\\n").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
 /// Structural problems that make the session unusable, and what generation needs from its first record.
 fn validate(recs: &[Record], reasons: &mut Vec<String>) -> (String, String, String, String) {
     let mut start = (String::new(), "/".to_string(), String::new(), String::new());
@@ -361,8 +378,11 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
             body.push(format!("  await page.waitForURL(u => u.href.split(\"#\")[0] === {});", js(&relative(&url, &origin))));
         }
     };
-    let throwing = |body: &mut Vec<String>, n: usize, seq: u64, title: &str, reason: &str| {
+    let throwing = |body: &mut Vec<String>, n: usize, seq: u64, title: &str, reason: &str, evidence: Option<String>| {
         body.push(format!("  await test.step({}, async () => {{", js(&format!("{n} NOT GENERATED {title}"))));
+        if let Some(e) = evidence {
+            body.push(format!("    // Recorded: {e}. Evidence for writing this step by hand; no locator for it was verified."));
+        }
         body.push(format!("    notGenerated({seq}, {});", js(reason)));
         body.push("  });".into());
     };
@@ -391,7 +411,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
                 };
                 match reason {
                     Err(reason) => {
-                        throwing(&mut body, n, r.seq, &what, &reason);
+                        throwing(&mut body, n, r.seq, &what, &reason, Some(recorded(a, n)));
                         blocked.push(Problem { step: Some(n), seq: r.seq, what, reason });
                     }
                     Ok((l, call, note)) => {
@@ -409,7 +429,7 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
                 wait_url(&mut body, arrived.take(), &mut warnings, r.seq);
                 acted = true;
                 let reason = format!("the recorder saw an interaction it does not record: {detail}");
-                throwing(&mut body, n, r.seq, "unsupported interaction", &reason);
+                throwing(&mut body, n, r.seq, "unsupported interaction", &reason, None);
                 unsupported.push(Problem { step: Some(n), seq: r.seq, what: "unsupported interaction".into(), reason });
             }
             // Already in the report through the analysis (`locator_problems`, `unavailable_response_bodies`) or `session.trust`.

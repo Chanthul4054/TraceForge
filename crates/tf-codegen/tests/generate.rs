@@ -716,3 +716,43 @@ fn t17_a_cors_preflight_is_not_reported_as_a_blocked_resource() {
     assert_eq!(fixtures(&g).iter().map(|f| (f["method"].as_str().unwrap(), f["url"].as_str().unwrap())).collect::<Vec<_>>(), [("POST", "http://api.test:3001/login")], "the preflight is not a fixture");
     assert!(g.report.missing_fixtures.is_empty(), "{:?}", g.report.missing_fixtures);
 }
+
+/// Day 7: a step that was not generated says what the recording holds about it, so a person can write it by hand:
+/// the action, the element's recorded evidence and the value. It is a comment, not a locator; a secret is named by
+/// its variable, never shown; and nothing the page recorded can end the comment and become code.
+#[test]
+fn t18_a_step_that_was_not_generated_shows_what_was_recorded() {
+    let mut b = B::new();
+    let changed = || Resolution::Unresolved { reason: "the page changed before the target could be verified".into() };
+    let el = |tag: &str, attrs: &[(&str, &str)], text: &str| Some(Target { tag: tag.into(), attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), text: text.into(), path: vec![1, 0] });
+    let fill = b.raw(ActionKind::Fill, vec![], changed(), Some("123456789"));
+    b.action(fill).target = el("input", &[("id", "account"), ("placeholder", "Account \"no\"")], "");
+    let secret = b.raw(ActionKind::Fill, vec![], changed(), None);
+    (b.action(secret).secret, b.action(secret).target) = (true, el("input", &[("type", "password")], ""));
+    let save = b.raw(ActionKind::Click, vec![], changed(), None);
+    b.action(save).target = el("button", &[("type", "submit")], "Save");
+    let hostile = b.raw(ActionKind::Click, vec![], changed(), None);
+    b.action(hostile).target = el("x\u{2028}globalThis.ranFromAComment = 1;\nfoo", &[("aria-label", "a\r\nb")], "c\u{2029}d");
+    let undescribed = b.raw(ActionKind::Click, vec![], changed(), None);
+    let g = gen(&b.end());
+    assert_eq!(g.status, Status::Incomplete);
+    let spec = file(&g, "flow.spec.ts");
+    let notes: Vec<&str> = spec.lines().filter(|l| l.contains("// Recorded:")).map(str::trim).collect();
+    let tail = ". Evidence for writing this step by hand; no locator for it was verified.";
+    assert_eq!(notes, [
+        format!("// Recorded: fill <input id=\"account\" placeholder=\"Account \\\"no\\\"\">, value \"123456789\"{tail}"),
+        format!("// Recorded: fill <input type=\"password\">, typing the secret from TF_SECRET_STEP_2 (never recorded){tail}"),
+        format!("// Recorded: click <button type=\"submit\"> with text \"Save\"{tail}"),
+        format!("// Recorded: click <x\\u2028globalThis.ranFromAComment = 1;\\nfoo aria-label=\"a\\r\\nb\"> with text \"c\\u2029d\"{tail}"),
+        format!("// Recorded: click an element the recorder did not describe{tail}"),
+    ]);
+    // Each note sits in its own step, right before the line that stops the test there, and is one line.
+    for seq in [fill, secret, save, hostile, undescribed] {
+        let at = spec.find(&format!("    notGenerated({seq}, ")).unwrap();
+        assert!(spec[..at].trim_end().lines().last().unwrap().trim_start().starts_with("// Recorded: "), "record {seq}");
+    }
+    assert!(!spec.contains(['\u{2028}', '\u{2029}', '\r']) && !spec.lines().any(|l| l.contains("ranFromAComment") && !l.trim_start().starts_with("//")), "nothing recorded ended the comment");
+    assert!(!spec.contains("page.locator("), "still no locator for any of them");
+    assert_eq!(g.report.blocked_actions.len(), 5);
+    playwright_accepts(&g, "t18");
+}
