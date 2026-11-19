@@ -110,6 +110,7 @@ What that means here, and what was measured:
 | **A** normal end | CLI teardown test: a replay ends by itself | 10 to 13 processes seen, **0 left** 500 ms after (3 of 3 runs) |
 | **B** time-out | CLI teardown test: a stuck replay hits the limit | job ended, no process left after **89 to 96 ms**, reported as such (3 of 3); the tree and repeated-run tests below: ended in 9 to 11 ms |
 | **C** `traceforge` killed | CLI: `traceforge` killed from outside with 10 replay processes; module: a helper holding the outer job, a replay job with a three-level tree, and a suspended runner not yet assigned, is killed | **0 left** (3 of 3); module: all gone within 12 to 13 ms, and the suspended runner never ran (its marker file was never written) |
+| Closing the job | a three-level tree in a job whose only handle is closed without the job being ended (property 6 alone; in C the outer job closes as well) | all three gone within 9 to 13 ms (3 of 3) |
 | **D** containment | a three-level node tree; real Playwright with Chrome | all three levels in the job and ended with it; Playwright: the job held node and 8 `chrome.exe`, none of their children outside it, all ended |
 | **E** breakaway | `CREATE_BREAKAWAY_FROM_JOB` from a process in the replay job, and from a child of node (inside libuv's job) | refused with error 5; inside libuv's job: started, **still in the replay job**, ended with it |
 | **F** stale or spoofed parent | see below | the unrelated process is **not in the job and survives** both the job being ended and the job being closed |
