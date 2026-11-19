@@ -861,18 +861,7 @@ async fn person_types(p: &Page, selector: &str, text: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs reference/rwa built; run alone"]
 async fn independent_reference_application() {
-    let rwa = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/rwa");
-    assert!(rwa.join("build/index.html").exists(), "reference/rwa is not built");
-    let commit = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(&rwa).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&commit.stdout).trim(), "0729f68", "the pinned commit");
-    // The application's own seed step, then its API exactly as its `start:api` script runs it (without coverage).
-    std::fs::copy(rwa.join("data/database-seed.json"), rwa.join("data/database.json")).unwrap();
-    let log = temp_root("replay-rwa-log").join("api.log");
-    let api = Proc(Command::new("node").args(["node_modules/ts-node/dist/bin.js", "-P", "tsconfig.tsnode.json", "--files", "backend/app.ts"]).current_dir(&rwa).env("NODE_ENV", "development")
-        .stdout(std::fs::File::create(&log).unwrap()).stderr(Stdio::null()).spawn().unwrap());
-    let files = Proc(Command::new("node").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/static.js")).arg(rwa.join("build")).arg("3000").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
-    wait_up(3001, "/checkAuth");
-    wait_up(3000, "/__hits");
+    let (api, files, log) = rwa_up("replay-rwa");
     let frontend_hits = || -> Value { serde_json::from_str(http_get(3000, "/__hits").unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
 
     // ── Record: a person signing in, moving between pages, adding a bank account, reading lists, dismissing a notification ──
@@ -885,10 +874,7 @@ async fn independent_reference_application() {
         p.wait_for(&has("#username")).await;
         if diag { p.eval(include_str!("diag.js")).await; }
         p.settle().await;
-        person_types(&p, "#username", "Heath93").await;
-        person_types(&p, "#password", "s3cret").await;
-        person_clicks(&p, "[data-test=signin-submit]").await;
-        p.wait_for(&format!("location.pathname === '/' && {} && {}", has("[data-test=sidenav-username]"), has("[data-test^=transaction-item]"))).await;
+        sign_in(&p).await;
         // Client-side navigation to the bank accounts page, then its form.
         person_clicks(&p, "[data-test=sidenav-bankaccounts]").await;
         p.wait_for(&format!("location.pathname === '/bankaccounts' && {}", has("[data-test=bankaccount-new]"))).await;
@@ -949,30 +935,12 @@ async fn independent_reference_application() {
     // with and no recorded-element evidence (target null). The steps TraceForge did generate stay exactly as
     // generated. Run through `traceforge verify` with the API still stopped, it shows what the recorded fixtures do
     // once every step can run: request matching and the frontend environment, apart from locator verification. ──
-    let diag_dir = copy_project(&project, "handwritten-steps");
-    let generated = std::fs::read_to_string(project.join("flow.spec.ts")).unwrap();
-    let waits = |step: u64| -> Vec<u64> { gen["fixtures"].as_array().unwrap().iter().filter(|f| f["step"] == step && f["waited_for"] == true).map(|f| f["id"].as_u64().unwrap()).collect() };
     let script = [("fill", "#username", "Heath93"), ("fill", "#password", "s3cret"), ("click", "[data-test=signin-submit]", ""), ("click", "[data-test=sidenav-bankaccounts]", ""),
         ("click", "[data-test=bankaccount-new]", ""), ("fill", "#bankaccount-bankName-input", "TraceForge Bank"), ("fill", "#bankaccount-routingNumber-input", "987654321"),
         ("fill", "#bankaccount-accountNumber-input", "123456789"), ("click", "[data-test=bankaccount-submit]", ""), ("click", "[data-test=sidenav-home]", ""),
         ("click", "[data-test=nav-personal-tab]", ""), ("click", "[data-test=nav-top-notifications-link]", ""), ("click", "[data-test^=notification-mark-read]", "")];
     assert_eq!(script.len(), actions.len(), "one hand-written step per recorded action");
-    let (mut spec, mut step, mut written) = (String::new(), 0usize, vec![]);
-    for line in generated.lines() {
-        if let Some(rest) = line.trim_start().strip_prefix("await test.step(\"") { step = rest.split(' ').next().unwrap().parse().unwrap_or(0); }
-        if let Some(rest) = line.trim_start().strip_prefix("notGenerated(") {
-            let (act, sel, value) = script[step - 1];
-            let call = if act == "fill" { format!("fill({})", serde_json::to_string(value).unwrap()) } else { "click()".into() };
-            let record = rest.split(',').next().unwrap();
-            spec += &format!("    await tf.step({{ step: {step}, record: {record}, waits: {:?} }}, page.locator({}), el => el.{call}, null); // hand-written\n", waits(step as u64), serde_json::to_string(sel).unwrap());
-            written.push(step);
-        } else {
-            spec += line;
-            spec += "\n";
-        }
-    }
-    println!("=== diagnostic: steps written by hand {written:?}; the others as generated ===");
-    std::fs::write(diag_dir.join("flow.spec.ts"), &spec).unwrap();
+    let diag_dir = write_steps_by_hand(&project, &gen, &script);
     let (dcode, dtext, d) = verify(&diag_dir, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
     let ids = |v: &Value| v.as_array().map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().or_else(|| x["fixture"].as_u64())).collect::<Vec<_>>());
     println!("=== diagnostic replay, unresolved steps written by hand (exit {dcode}) ===\n{dtext}\nserved fixtures {:?} of {}; missing {:?}; unexpected requests {}; timeouts {}; failures {}",
@@ -991,5 +959,154 @@ async fn independent_reference_application() {
     assert_eq!(trap.hits(), 0, "port 3001 was contacted: {:?}", trap.said());
     assert_eq!(after["unexpected"].as_u64().unwrap(), recorded_unexpected, "the file server was asked for something that is not a file or a page: {}", after["last"]);
     scan_dir(&project);
+    drop(files);
+}
+
+/// The reference application, seeded and running: its own seed step, its API on port 3001 exactly as its
+/// `start:api` script runs it (without coverage), its build on port 3000. Drop the first to stop the API.
+fn rwa_up(name: &str) -> (Proc, Proc, PathBuf) {
+    let rwa = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference/rwa");
+    assert!(rwa.join("build/index.html").exists(), "reference/rwa is not built");
+    let commit = Command::new("git").args(["rev-parse", "--short", "HEAD"]).current_dir(&rwa).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&commit.stdout).trim(), "0729f68", "the pinned commit");
+    std::fs::copy(rwa.join("data/database-seed.json"), rwa.join("data/database.json")).unwrap();
+    let log = temp_root(&format!("{name}-log")).join("api.log");
+    let api = Proc(Command::new("node").args(["node_modules/ts-node/dist/bin.js", "-P", "tsconfig.tsnode.json", "--files", "backend/app.ts"]).current_dir(&rwa).env("NODE_ENV", "development")
+        .stdout(std::fs::File::create(&log).unwrap()).stderr(Stdio::null()).spawn().unwrap());
+    let files = Proc(Command::new("node").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/static.js")).arg(rwa.join("build")).arg("3000").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    wait_up(3001, "/checkAuth");
+    wait_up(3000, "/__hits");
+    (api, files, log)
+}
+
+/// Signs in as the seeded user, as a person would, and waits for the home page with its list.
+async fn sign_in(p: &Page) {
+    person_types(p, "#username", "Heath93").await;
+    person_types(p, "#password", "s3cret").await;
+    person_clicks(p, "[data-test=signin-submit]").await;
+    p.wait_for("location.pathname === '/' && !!document.querySelector('[data-test=sidenav-username]') && !!document.querySelector('[data-test^=transaction-item]')").await;
+}
+
+/// Day 6 diagnostic, NOT TraceForge output: a copy of the generated project in which each step TraceForge did not
+/// generate is written by hand from `script` (one `(fill|click, selector, value)` per recorded action), with no
+/// recorded-element evidence (target null). The generated steps stay exactly as generated.
+fn write_steps_by_hand(project: &Path, gen: &Value, script: &[(&str, &str, &str)]) -> PathBuf {
+    let diag_dir = copy_project(project, "handwritten-steps");
+    let generated = std::fs::read_to_string(project.join("flow.spec.ts")).unwrap();
+    let waits = |step: u64| -> Vec<u64> { gen["fixtures"].as_array().unwrap().iter().filter(|f| f["step"] == step && f["waited_for"] == true).map(|f| f["id"].as_u64().unwrap()).collect() };
+    let (mut spec, mut step, mut written) = (String::new(), 0usize, vec![]);
+    for line in generated.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("await test.step(\"") { step = rest.split(' ').next().unwrap().parse().unwrap_or(0); }
+        if let Some(rest) = line.trim_start().strip_prefix("notGenerated(") {
+            let (act, sel, value) = script[step - 1];
+            let call = if act == "fill" { format!("fill({})", serde_json::to_string(value).unwrap()) } else { "click()".into() };
+            let record = rest.split(',').next().unwrap();
+            spec += &format!("    await tf.step({{ step: {step}, record: {record}, waits: {:?} }}, page.locator({}), el => el.{call}, null); // hand-written\n", waits(step as u64), serde_json::to_string(sel).unwrap());
+            written.push(step);
+        } else {
+            spec += line;
+            spec += "\n";
+        }
+    }
+    println!("=== diagnostic: steps written by hand {written:?}; the others as generated ===");
+    std::fs::write(diag_dir.join("flow.spec.ts"), &spec).unwrap();
+    diag_dir
+}
+
+/// Day 7: a second workflow on the same application, unlike the first one: a payment to a contact found with the
+/// search box, typed in two parts at a person's pace, so that the page asks the API twice with different queries
+/// (the box searches on every change, 200 ms debounced) where the recorder may see one fill; then an amount, a
+/// note, the payment, and back to the list. Same method as above: real input, generated through the binary,
+/// replayed with the API stopped, then the diagnostic with the unresolved steps written by hand. What it measures
+/// is printed; what it asserts is isolation and that the verdicts agree with what was generated.
+///
+/// `cargo test -p tf-cli --test replay independent_reference_payment -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs reference/rwa built; run alone"]
+async fn independent_reference_payment_flow() {
+    let (api, files, log) = rwa_up("replay-rwa-pay");
+    let frontend_hits = || -> Value { serde_json::from_str(http_get(3000, "/__hits").unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
+    let has = |sel: &str| format!("!!document.querySelector('{sel}')");
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa-pay"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
+        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+        p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
+        p.wait_for(&has("#username")).await;
+        p.settle().await;
+        sign_in(&p).await;
+        person_clicks(&p, "[data-test=nav-top-new-transaction]").await;
+        p.wait_for(&format!("location.pathname === '/transaction/new' && {}", has("[data-test^=user-list-item]"))).await;
+        person_types(&p, "#user-list-search-input", "Da").await;
+        person_types(&p, "#user-list-search-input", "rrel").await;
+        // Darrel Ortiz (seeded user Dina20): the search is fuzzy, so others may be listed with him.
+        p.wait_for(&has("[data-test=user-list-item-_XblMqbuoP]")).await;
+        person_clicks(&p, "[data-test=user-list-item-_XblMqbuoP]").await;
+        p.wait_for(&has("#amount")).await;
+        person_types(&p, "#amount", "25").await;
+        person_types(&p, "#transaction-create-description-input", "Day 7 lunch").await;
+        person_clicks(&p, "[data-test=transaction-create-submit-payment]").await;
+        p.wait_for(&has("[data-test=new-transaction-return-to-transactions]")).await;
+        person_clicks(&p, "[data-test=new-transaction-return-to-transactions]").await;
+        p.wait_for(&format!("location.pathname === '/' && {}", has("[data-test^=transaction-item]"))).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    })
+    .await
+    .unwrap();
+    let api_log = std::fs::read_to_string(&log).unwrap();
+    let recorded_unexpected = frontend_hits()["unexpected"].as_u64().unwrap();
+    drop(api);
+    let trap = Trap::listen(3001);
+
+    let session = FileStore::new(o.session_dir.parent().unwrap()).load(o.session_dir.file_name().unwrap().to_str().unwrap()).unwrap();
+    let actions: Vec<&Action> = session.records.iter().filter_map(|r| match &r.event { Event::Action(a) => Some(a), _ => None }).collect();
+    println!("=== recording {} ===\n{} records, {} actions, the API served {} requests", session.id, session.records.len(), actions.len(), api_log.lines().filter(|l| l.contains(" /")).count());
+    for l in api_log.lines().filter(|l| l.contains(" /")) {
+        println!("  api: {}", l.trim());
+    }
+    for a in &actions {
+        println!("  {} {:?} {:?} {:<40} {:?} | target {:?}", a.id, a.action, a.value, a.locator().map_or("(no verified locator)", |l| l.code.as_str()), a.resolution, a.target.as_ref().map(|t| (&t.tag, &t.attrs, &t.text)));
+    }
+    for r in &session.records {
+        if let Event::Exchange(e) = &r.event {
+            if tf_analyze::is_api(e) || e.method != "GET" {
+                println!("  {:<7} {} {:?} {:?} issued during the dispatch of action {:?} | {:?}", e.method, e.url, e.status, e.body, e.issued_by, e.attribution);
+            }
+        }
+    }
+
+    let (code, text, project) = generate(&o.session_dir, &[]);
+    println!("=== generate (exit {code}) ===\n{text}\n=== flow.spec.ts ===\n{}", std::fs::read_to_string(project.join("flow.spec.ts")).unwrap_or_default());
+    let gen = json_file(&project.join("traceforge-report.json"));
+    let (code, text, r) = verify(&project, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
+    println!("=== verify (exit {code}) ===\n{text}");
+
+    // The diagnostic: each unresolved step written as a person would, from what the recording says about it
+    // (the element's id, or the control this test pressed for the element's text) and the recorded value.
+    let pressed = [("Sign In", "[data-test=signin-submit]"), ("New", "[data-test=nav-top-new-transaction]"), ("P: 887-309-1593", "[data-test=user-list-item-_XblMqbuoP]"),
+        ("Pay", "[data-test=transaction-create-submit-payment]"), ("Return To Transactions", "[data-test=new-transaction-return-to-transactions]")];
+    let script: Vec<(&str, String, String)> = actions.iter().map(|a| {
+        let t = a.target.as_ref().expect("the recording describes every target");
+        let sel = t.attrs.get("id").map(|id| format!("#{id}")).or_else(|| pressed.iter().find(|(k, _)| t.text.trim().starts_with(k)).map(|(_, s)| s.to_string()))
+            .unwrap_or_else(|| panic!("no hand-written selector for {t:?}"));
+        let act = if a.action == ActionKind::Fill { "fill" } else { "click" };
+        (act, sel, if a.secret { "s3cret".into() } else { a.value.clone().unwrap_or_default() })
+    }).collect();
+    let script: Vec<(&str, &str, &str)> = script.iter().map(|(a, s, v)| (*a, s.as_str(), v.as_str())).collect();
+    let diag_dir = write_steps_by_hand(&project, &gen, &script);
+    let (dcode, dtext, d) = verify(&diag_dir, "http://localhost:3000", &[], &[("TF_SECRET_STEP_2", "s3cret")]);
+    let ids = |v: &Value| v.as_array().map_or(vec![], |a| a.iter().filter_map(|x| x.as_u64().or_else(|| x["fixture"].as_u64())).collect::<Vec<_>>());
+    let total = gen["fixtures"].as_array().map_or(0, Vec::len);
+    println!("=== diagnostic replay, unresolved steps written by hand (exit {dcode}) ===\n{dtext}\nserved fixtures {:?} of {total}; missing {}; unexpected requests {}; timeouts {}; failures {}",
+        ids(&d["served_fixtures"]), d["missing_fixtures"], d["unexpected_requests"], d["timeouts"], strings(&d["failures"]));
+    let after = frontend_hits();
+    let count = |v: &Value, k: &str| v[k].as_array().map_or(0, Vec::len);
+    println!("=== run summary ===\nsession {} | recorded actions {} | generated actions {} | fixtures {total} | generated replay: status {}, served {} | diagnostic: status {}, served {}, missing {}, unexpected {} | connections to port 3001 {} | requests to the file server that were not files or pages {}",
+        session.id, actions.len(), count(&gen, "generated_actions"), r["status"], count(&r, "served_fixtures"), d["status"], count(&d, "served_fixtures"), count(&d, "missing_fixtures"), count(&d, "unexpected_requests"),
+        trap.hits(), after["unexpected"].as_u64().unwrap() - recorded_unexpected);
+    // Neither replay may pass with steps TraceForge did not generate, and nothing may reach where the API was.
+    assert!(gen["blocked_actions"].as_array().unwrap().is_empty() || (r["status"] != "passed" && d["status"] != "passed"), "a replay with steps that were not generated passed");
+    assert_eq!(trap.hits(), 0, "port 3001 was contacted: {:?}", trap.said());
+    assert_eq!(after["unexpected"].as_u64().unwrap(), recorded_unexpected, "the file server was asked for something that is not a file or a page: {}", after["last"]);
+    scan_dir(&project);
+    scan_dir(&diag_dir);
     drop(files);
 }
