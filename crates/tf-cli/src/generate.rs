@@ -7,6 +7,8 @@ use tf_store::SessionStore;
 pub struct Written {
     pub out: PathBuf,
     pub generation: Generation,
+    /// Generated files not written because a file of that name, not written by TraceForge, was there and is kept.
+    pub kept: Vec<&'static str>,
 }
 
 /// `session_dir` is one session's directory inside a store. Default output: `<session_dir>/playwright`.
@@ -24,15 +26,19 @@ pub fn generate(session_dir: &Path, out: Option<&Path>, allow_recovered: bool) -
         return Err(format!("{} is not empty and was not written by TraceForge; choose another --out", out.display()));
     }
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    // A README or .gitignore a person put in a folder TraceForge wrote (before it generated those two) is theirs.
+    let kept: Vec<&'static str> = [tf_codegen::README, tf_codegen::GITIGNORE].into_iter()
+        .filter(|n| std::fs::read_to_string(out.join(n)).is_ok_and(|t| !t.lines().next().unwrap_or("").contains(tf_codegen::GENERATED_MARK)))
+        .collect();
     // A project left by an earlier run must not outlive a generation that produced none.
     // Nor may a replay result: it described the files that are about to be replaced.
-    for name in FILES.into_iter().chain([tf_codegen::REPLAY_REPORT]) {
+    for name in FILES.into_iter().chain([tf_codegen::REPLAY_REPORT]).filter(|n| !kept.contains(n)) {
         let _ = std::fs::remove_file(out.join(name));
     }
-    for f in &generation.files {
+    for f in generation.files.iter().filter(|f| !kept.contains(&f.path)) {
         std::fs::write(out.join(f.path), &f.text).map_err(|e| format!("{}: {e}", out.join(f.path).display()))?;
     }
-    Ok(Written { out, generation })
+    Ok(Written { out, generation, kept })
 }
 
 /// What a person needs to see. The first line is the status; nothing here says the test passes.
@@ -65,8 +71,11 @@ pub fn summary(w: &Written) -> String {
     list("warnings", r.warnings.iter().map(p).collect());
     s += &format!("\n{} steps generated, {} fixtures", r.generated_actions.len(), r.fixtures.len());
     s += &format!("\nreport: {}", w.out.join(REPORT).display());
+    for name in &w.kept {
+        s += &format!("\n{name} was not written: the one in the folder was not written by TraceForge and is kept as it is");
+    }
     if w.generation.status != Status::Blocked {
-        s += &format!("\nproject: {}\nreplay: not_run\n  to replay it: npm install in the project, then traceforge verify \"{}\" (--base <url> if the application's files are served elsewhere)", w.out.display(), w.out.display());
+        s += &format!("\nproject: {} (its README.md says how to run it)\nreplay: not_run\n  to replay it: npm install in the project, then traceforge verify \"{}\" (--base <url> if the application's files are served elsewhere)", w.out.display(), w.out.display());
     }
     s
 }

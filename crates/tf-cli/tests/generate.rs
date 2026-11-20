@@ -60,7 +60,7 @@ async fn generate_from_a_real_recording() {
     let (code, text) = traceforge(&["generate", &dir]);
     println!("--- generate ({} ms) ---\n{text}", started.elapsed().as_millis());
     let out = o.session_dir.join("playwright");
-    assert_eq!(names(&out), ["flow.fixtures.json", "flow.spec.ts", "package.json", "playwright.config.ts", "traceforge-report.json", "traceforge-routes.ts"]);
+    assert_eq!(names(&out), [".gitignore", "README.md", "flow.fixtures.json", "flow.spec.ts", "package.json", "playwright.config.ts", "traceforge-report.json", "traceforge-routes.ts"]);
     let (spec, report): (String, serde_json::Value) = (read(&out, "flow.spec.ts"), serde_json::from_str(&read(&out, "traceforge-report.json")).unwrap());
     println!("--- flow.spec.ts ---\n{spec}");
 
@@ -106,6 +106,19 @@ async fn generate_from_a_real_recording() {
     let before: Vec<String> = names(&out).iter().map(|f| read(&out, f)).collect();
     assert_eq!(traceforge(&["generate", &dir]).0, code);
     assert_eq!(before, names(&out).iter().map(|f| read(&out, f)).collect::<Vec<_>>());
+    // Day 8: a README or .gitignore a person put in the folder (one TraceForge did not write) is kept on regeneration.
+    std::fs::write(out.join("README.md"), "# My notes on this flow").unwrap();
+    std::fs::write(out.join(".gitignore"), "dist/").unwrap();
+    std::fs::write(out.join("flow.spec.ts"), "edited").unwrap();
+    let (again, text) = traceforge(&["generate", &dir]);
+    assert_eq!(again, code);
+    assert_eq!((read(&out, "README.md").as_str(), read(&out, ".gitignore").as_str()), ("# My notes on this flow", "dist/"), "theirs, kept");
+    assert!(text.contains("README.md was not written: the one in the folder was not written by TraceForge and is kept as it is") && text.contains(".gitignore was not written"), "{text}");
+    assert_eq!(read(&out, "flow.spec.ts"), spec, "the generated files are TraceForge's, and are written again");
+    std::fs::remove_file(out.join("README.md")).unwrap();
+    std::fs::remove_file(out.join(".gitignore")).unwrap();
+    traceforge(&["generate", &dir]);
+    assert_eq!(before, names(&out).iter().map(|f| read(&out, f)).collect::<Vec<_>>(), "once removed, they are generated again");
     let foreign = data.join("someone-elses");
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::write(foreign.join("notes.txt"), "mine").unwrap();
@@ -157,7 +170,7 @@ fn quarantined_and_recovered_sessions_through_the_binary() {
 
     let (code, text) = traceforge(&["generate", &dir, "--allow-recovered"]);
     assert!(code == 3 && text.starts_with("UNTRUSTED") && text.contains("did not end normally"), "{text}");
-    assert_eq!(names(&out).len(), 6);
+    assert_eq!(names(&out).len(), tf_codegen::FILES.len());
     assert!(read(&out, "flow.spec.ts").contains("trust: \"recovered\""));
 
     // Asked again without permission: the project written a moment ago is removed, not left looking current.
