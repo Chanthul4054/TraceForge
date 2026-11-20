@@ -1110,3 +1110,114 @@ async fn independent_reference_payment_flow() {
     scan_dir(&diag_dir);
     drop(files);
 }
+
+/// Every file under `dir` (recursively) whose bytes hold `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut hits = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            hits.extend(files_holding(&p, needle));
+        } else if std::fs::read(&p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes())) {
+            hits.push(p);
+        }
+    }
+    hits
+}
+
+/// Day 8, priority 1. A value supplied for a secret field (`TF_SECRET_STEP_n`) is typed into the page. When the
+/// replay then fails, Playwright's snapshot of the failed page (`error-context.md`, also in the HTML report)
+/// recorded every field's value, the password field's included. Shown first with the guard taken out of the
+/// generated config (the leak), then as generated: a failure at the step right after the secret (the page changed)
+/// and the test's own time limit while it waits after the secret leave no file and print nothing that holds the
+/// value, and the failure is still described. `traceforge verify` keeps none of Playwright's output and switches
+/// the snapshot and tracing off itself whenever a secret is supplied, even with the guard removed.
+/// Not covered, by design (DAY8.md): a trace a developer switches on, and an assertion a person writes on the field.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supplied_secret_is_in_no_failure_artefact() {
+    const SECRET: &str = "tfSynthetic-7f3a9c-Q2xVb8"; // synthetic; never a real credential
+    let password = seeds().into_iter().find(|(k, _)| k == "password").unwrap().1;
+    let backend = Server::start(4620);
+    let session = record_flow("replay-secret", &backend, |p| async move {
+        p.type_into("#username", "demo").await;
+        p.type_into("#password", &password).await;
+        p.click_like_a_user("[data-testid=signin]").await;
+        p.wait_for(&format!("{OUT}.startsWith('Signed in')")).await;
+    })
+    .await;
+    drop(backend);
+    let (code, text, project) = generate(&session, &[]);
+    assert!(code == 0 && text.starts_with("COMPLETE"), "{text}");
+    let guard = "process.env.PLAYWRIGHT_NO_COPY_PROMPT = '1';";
+    assert!(std::fs::read_to_string(project.join("playwright.config.ts")).unwrap().contains(guard));
+
+    // The application as it is now, two ways. Sign-in renamed: step 3 finds nothing, right after the secret was typed.
+    // Sign-in that does nothing: step 3 waits for the sign-in answer until the test's own limit ends it.
+    let public = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/app/public");
+    let page_as = |name: &str, change: &dyn Fn(String) -> String| {
+        let dir = temp_root(&format!("replay-secret-{name}"));
+        for f in std::fs::read_dir(&public).unwrap().flatten() {
+            std::fs::copy(f.path(), dir.join(f.file_name())).unwrap();
+        }
+        let index = std::fs::read_to_string(dir.join("index.html")).unwrap();
+        std::fs::write(dir.join("index.html"), change(index)).unwrap();
+        dir
+    };
+    let renamed = Server::start_in(4621, true, &page_as("renamed", &|s| s.replace(r#"data-testid="signin""#, r#"data-testid="sign-in""#)));
+    let inert = Server::start_in(4622, true, &page_as("inert", &|s| s.replace(r#"<script src="/app.js">"#, r#"<script>document.querySelector('[data-testid=signin]').addEventListener('click', e => e.stopImmediatePropagation());</script><script src="/app.js">"#)));
+
+    let without_guard = |name: &str| {
+        let dir = copy_project(&project, name);
+        let config = std::fs::read_to_string(dir.join("playwright.config.ts")).unwrap();
+        std::fs::write(dir.join("playwright.config.ts"), config.lines().filter(|l| !l.contains(guard)).collect::<Vec<_>>().join("\n")).unwrap();
+        dir
+    };
+    // As a developer runs the project: Playwright's own command, the generated config, the secret supplied.
+    let run = |dir: &Path, base: &str, args: &[&str], step_ms: &str| -> String {
+        let out = Command::new("node").arg(modules().join("@playwright/test/cli.js")).arg("test").args(args).current_dir(dir)
+            .env("TF_BASE", base).env("NODE_PATH", modules()).env("TF_SECRET_STEP_2", SECRET).env("TF_STEP_TIMEOUT_MS", step_ms)
+            .env("PLAYWRIGHT_HTML_OPEN", "never").env_remove("PLAYWRIGHT_NO_COPY_PROMPT").output().unwrap();
+        assert!(!out.status.success(), "the replay was meant to fail");
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let context = |dir: &Path| std::fs::read_to_string(dir.join("test-results/flow-recorded-flow/error-context.md")).unwrap_or_default();
+
+    // The leak, as it was: the snapshot of the failed page holds the typed secret.
+    let before = without_guard("secret-unguarded");
+    run(&before, &renamed.url(), &["--reporter=line"], "1500");
+    let leaked = context(&before).lines().any(|l| l.trim_start().starts_with(r#"- textbox "Password""#) && l.ends_with(&format!(": {SECRET}")));
+    assert!(leaked && !files_holding(&before, SECRET).is_empty(),
+        "without the guard, the failed page's snapshot records the password field's value:\n{}", context(&before));
+
+    // As generated: failing right after the secret, then by time limit while waiting after it; line and HTML reports.
+    // (The step waits longer than the test may last, so the test's own limit is what ends the second one.)
+    for (name, base, args, step_ms, says) in [
+        ("secret-step-after", renamed.url(), vec!["--reporter=line"], "1500", "step 3 (record"),
+        ("secret-timeout-after", inert.url(), vec!["--reporter=html", "--timeout", "4000"], "20000", "Test timeout of 4000ms exceeded"),
+    ] {
+        let dir = copy_project(&project, name);
+        let printed = run(&dir, &base, &args, step_ms);
+        assert!(printed.contains(says) || context(&dir).contains(says), "{name}: the failure is still described:\n{printed}");
+        assert!(context(&dir).contains("# Error details"), "{name}: error-context.md is still written, with the error:\n{}", context(&dir));
+        assert!(!printed.contains(SECRET), "{name}: printed:\n{printed}");
+        assert_eq!(files_holding(&dir, SECRET), Vec::<PathBuf>::new(), "{name}: a file the run left holds the secret");
+    }
+
+    // `traceforge verify`, with the guard removed from the config: it turns the snapshot and tracing off itself,
+    // only while a secret is supplied, and leaves none of Playwright's output in the project.
+    let spied = without_guard("secret-verify");
+    let spy = spied.join("spy.ndjson"); // a line from each process that loads the config: the runner, then its worker
+    let mut config = std::fs::read_to_string(spied.join("playwright.config.ts")).unwrap();
+    config = format!("require('fs').appendFileSync({}, JSON.stringify({{ snapshotOff: process.env.PLAYWRIGHT_NO_COPY_PROMPT ?? null, argv: process.argv }}) + '\\n');\n{config}", serde_json::to_string(&spy.to_string_lossy()).unwrap());
+    std::fs::write(spied.join("playwright.config.ts"), config).unwrap();
+    for (env, off) in [(vec![("TF_STEP_TIMEOUT_MS", "1500"), ("TF_SECRET_STEP_2", SECRET)], true), (vec![("TF_STEP_TIMEOUT_MS", "1500")], false)] {
+        let _ = std::fs::remove_file(&spy);
+        let (code, text, r) = verify(&spied, &renamed.url(), &[], &env);
+        let seen: Vec<Value> = std::fs::read_to_string(&spy).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let traced_off = seen.iter().any(|p| p["argv"].as_array().unwrap().windows(2).any(|w| w[0] == "--trace" && w[1] == "off"));
+        assert!(seen.len() >= 2 && seen.iter().all(|p| (p["snapshotOff"] == "1") == off) && traced_off == off, "secret supplied: {off}; {seen:?}");
+        assert!(code == 1 && r["status"] == "failed" && !text.contains(SECRET), "{text}");
+        assert!(!spied.join("test-results").exists() && files_holding(&spied, SECRET).is_empty(), "nothing of Playwright's output is in the project");
+    }
+    drop((renamed, inert));
+}

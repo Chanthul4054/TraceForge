@@ -460,9 +460,8 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         r
     };
     // A value a person supplied for a secret field is theirs: it must not come back out in a report.
-    let secrets: Vec<String> = std::env::vars().chain(opts.env.iter().cloned()).filter(|(k, v)| k.starts_with("TF_SECRET_") && !v.is_empty()).map(|(_, v)| v).collect();
     let mut out = serde_json::to_string_pretty(&report).unwrap();
-    for s in &secrets {
+    for s in &supplied_secrets(opts) {
         let quoted = serde_json::to_string(s).unwrap();
         out = out.replace(&quoted[1..quoted.len() - 1], "{{secret:supplied}}");
     }
@@ -470,6 +469,11 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         report.warnings.push(format!("the replay report could not be written: {e}"));
     }
     report
+}
+
+/// Values supplied for secret fields (`TF_SECRET_*`), from this process's environment or the options.
+fn supplied_secrets(opts: &Options) -> Vec<String> {
+    std::env::vars().chain(opts.env.iter().cloned()).filter(|(k, v)| k.starts_with("TF_SECRET_") && !v.is_empty()).map(|(_, v)| v).collect()
 }
 
 /// How long the replay's processes may take to be gone once its job has been ended.
@@ -492,6 +496,11 @@ fn execute(project: &Path, cli: &Path, modules: &Path, opts: &Options, run: &mut
         c.arg(cli).args(["test", "--reporter=json", "--output"]).arg(tmp.join("results")).current_dir(project)
             .env("TF_REPLAY_LOG", &log_path).env("TF_BASE", &run.base).env("NODE_PATH", modules).envs(opts.env.iter().cloned())
             .stdin(Stdio::null()).stdout(std::fs::File::create(&out_path)?).stderr(std::fs::File::create(&err_path)?);
+        if !supplied_secrets(opts).is_empty() {
+            // A supplied secret is typed into the page. Playwright's snapshot of a failed page and a trace would both
+            // write it to disk (Day 8), and nothing here keeps them: neither is made, whatever the project's config says.
+            c.env("PLAYWRIGHT_NO_COPY_PROMPT", "1").args(["--trace", "off"]);
+        }
         // In the job before it runs; never started outside it.
         let child = job::start_in(&job, &mut c)?;
         Ok::<_, std::io::Error>((job, child))
