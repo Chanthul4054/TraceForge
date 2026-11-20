@@ -1029,10 +1029,12 @@ async fn independent_reference_payment_flow() {
     let (api, files, log) = rwa_up("replay-rwa-pay");
     let frontend_hits = || -> Value { serde_json::from_str(http_get(3000, "/__hits").unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
     let has = |sel: &str| format!("!!document.querySelector('{sel}')");
+    let diag = std::env::var_os("TF_DIAG").is_some(); // see diag.js
     let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa-pay"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
         let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
         p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
         p.wait_for(&has("#username")).await;
+        if diag { p.eval(include_str!("diag.js")).await; }
         p.settle().await;
         sign_in(&p).await;
         person_clicks(&p, "[data-test=nav-top-new-transaction]").await;
@@ -1050,6 +1052,7 @@ async fn independent_reference_payment_flow() {
         person_clicks(&p, "[data-test=new-transaction-return-to-transactions]").await;
         p.wait_for(&format!("location.pathname === '/' && {}", has("[data-test^=transaction-item]"))).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
+        if diag { println!("=== diagnosis ===\n{}", serde_json::to_string_pretty(&p.eval("window.__diag").await).unwrap()); }
     })
     .await
     .unwrap();

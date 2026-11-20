@@ -11,6 +11,10 @@
   const key = el => el.getAttribute('data-test') ? `[data-test="${el.getAttribute('data-test')}"]` : el.id ? '#' + CSS.escape(el.id) : null;
   const name = el => !el || el.nodeType !== 1 ? (el ? el.nodeName : '-') : `<${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${el.getAttribute('data-test') ? ' data-test=' + el.getAttribute('data-test') : ''}>@${id(el)}`;
   const where = (t, el) => t === el ? 'THE TARGET' : el.contains(t) ? 'inside the target' : t.contains(el) ? 'an ancestor of the target' : !t.isConnected ? 'a node no longer in the page' : 'elsewhere';
+  // Day 8: what an added node could change for a role locator: text (a name), a role or focus (a match).
+  const kind = x => x.nodeType !== 1 ? (x.nodeType === 3 && x.data.trim() ? ' (text)' : '') : ` (${x.textContent.trim() ? 'text' : 'no text'}${x.matches('button,a,[role],input,select,textarea,[tabindex]') || x.querySelector('button,a,[role],input,select,textarea,[tabindex]') ? ', role or focus' : ''}${x.closest('[aria-hidden=true]') ? ', aria-hidden' : ''})`;
+  const sheets = () => { let n = 0, r = 0; for (const s of document.styleSheets) { n++; try { r += s.cssRules.length; } catch (e) {} } return `${n} sheets, ${r} rules`; };
+  let sheetSig = sheets();
   const buffer = [];
   const mo = new MutationObserver(r => buffer.push(...r));
   mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true, attributeOldValue: true });
@@ -20,10 +24,12 @@
     const seen = {};
     for (const r of buffer.splice(0)) {
       const what = r.type === 'attributes' ? `attribute ${r.attributeName} ${JSON.stringify(String(r.oldValue).slice(0, 60))} -> ${JSON.stringify(String(r.target.getAttribute(r.attributeName)).slice(0, 60))}`
-        : r.type === 'childList' ? `children +${r.addedNodes.length} -${r.removedNodes.length}${[...r.addedNodes].slice(0, 2).map(x => ' +' + name(x)).join('')}${[...r.removedNodes].slice(0, 2).map(x => ' -' + name(x) + (x.contains && x.contains(el) ? ' (CONTAINS THE TARGET)' : '')).join('')}` : 'text';
+        : r.type === 'childList' ? `children +${r.addedNodes.length} -${r.removedNodes.length}${[...r.addedNodes].slice(0, 2).map(x => ' +' + name(x) + kind(x)).join('')}${[...r.removedNodes].slice(0, 2).map(x => ' -' + name(x) + (x.contains && x.contains(el) ? ' (CONTAINS THE TARGET)' : '')).join('')}` : 'text';
       const line = `${what} on ${name(r.target.nodeType === 1 ? r.target : r.target.parentElement)} (${where(r.target, el)})`;
       seen[line] = (seen[line] || 0) + 1;
     }
+    const sig = sheets();
+    if (sig !== sheetSig) { seen[`style sheets: ${sheetSig} -> ${sig}`] = 1; sheetSig = sig; }
     const now = k ? [...document.querySelectorAll(k)] : [];
     log.push({ ms: Math.round((performance.now() - t0) * 10) / 10, label, target: name(el), connected: el.isConnected,
       by_key: k ? `${k}: ${now.length} match(es)${now.length ? ', ' + (now.includes(el) ? 'the same node' : 'ANOTHER node ' + name(now[0])) : ''}` : 'no data-test or id',
@@ -33,6 +39,7 @@
   let hovered = null;
   window.addEventListener('pointerover', e => { const el = target(e); if (el && el !== hovered) { hovered = el; mark('hover', el, key(el)); } }, true);
   window.addEventListener('pointerdown', e => { const el = target(e); if (el) mark('press', el, key(el)); }, true);
+  window.addEventListener('pointerup', e => { const el = target(e); if (el) mark('release', el, key(el)); }, true);
   window.addEventListener('focusin', e => { const el = target(e); if (el) mark('focus', el, key(el)); }, true);
   const around = type => {
     window.addEventListener(type, e => {
@@ -50,7 +57,11 @@
   // Requests: which event of the user's came last before each one, how long before, and whether that event's
   // handlers had already returned and a later task had run (then the request was not issued by the dispatch).
   let ev = null;
-  for (const type of ['click', 'change', 'submit', 'keydown']) {
+  // Day 8: typing. Each input event, with the field's value then (never a password's), and each request with the
+  // focused field's value when it was issued.
+  const valueOf = f => !f || !('value' in f) ? '-' : f.type === 'password' ? '(password)' : JSON.stringify(String(f.value).slice(0, 40));
+  window.addEventListener('input', e => { const f = e.composedPath()[0]; mark(`input ${valueOf(f)}`, f, key(f)); }, true);
+  for (const type of ['click', 'change', 'submit', 'keydown', 'input']) {
     window.addEventListener(type, e => {
       const mine = ev = { what: `${type} on ${name(target(e))}`, at: performance.now(), returned: false, task: false };
       // The recorder's own rule for the end of a dispatch: the event reached window again, plus one microtask.
@@ -64,9 +75,9 @@
   window.addEventListener('submit', e => { back = false; setTimeout(() => log.push({ ms: Math.round((performance.now() - t0) * 10) / 10, label: 'submit event', target: name(e.target), connected: true, more_changes: 0, changes: [],
     by_key: `propagation stopped by the page: ${e.cancelBubble}; default prevented: ${e.defaultPrevented}; reached window again: ${back}` }), 0); }, true);
   const open = XMLHttpRequest.prototype.open, sendx = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (m, u) { this.__d = `${m} ${String(u).split('?')[0]}`; return open.apply(this, arguments); };
+  XMLHttpRequest.prototype.open = function (m, u) { this.__d = `${m} ${String(u).slice(0, 120)}`; return open.apply(this, arguments); };
   XMLHttpRequest.prototype.send = function () {
-    log.push({ ms: Math.round((performance.now() - t0) * 10) / 10, label: 'request', target: this.__d, connected: true, more_changes: 0, changes: [],
+    log.push({ ms: Math.round((performance.now() - t0) * 10) / 10, label: 'request', target: this.__d, connected: true, more_changes: 0, changes: [], focused_value: valueOf(document.activeElement),
       by_key: ev ? `last event: ${ev.what}, ${Math.round((performance.now() - ev.at) * 10) / 10} ms earlier; its dispatch had ${ev.returned ? 'ended' : 'NOT ended'}; a later task had ${ev.task ? 'run' : 'not run'}; stack: ${(new Error().stack || '').split('\n').slice(2, 9).map(s => s.trim().replace(/\(?https?:\/\/[^)]*\/([^/)]+)\)?/, '$1')).join(' < ')}` : 'no event yet' });
     return sendx.apply(this, arguments);
   };
