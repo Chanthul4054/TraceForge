@@ -258,6 +258,9 @@ export async function install(page: Page, fixtures: Fixture[], origin: string, f
         verified = true;
       }
       try { await act(el!); } catch (e) { fail('action_failed', String(e).split('\n')[0]); }
+      // After the action, so whatever the page then asks for is still recorded and judged.
+      const unknown = s.waits.filter(id => !done.has(id));
+      if (unknown.length) fail('fixtures_changed', `it waits for recorded call ${unknown.join(', ')}, which flow.fixtures.json does not hold: the project's files no longer match each other (generate the project again)`);
       try { for (const id of s.waits) await served(id); } catch (e) { fail('answer_timeout', String(e).split('\n')[0].replace('Error: TraceForge: ', '')); }
       log({ t: 'step', state: 'ok', ...s, target: verified ? 'verified' : 'no evidence recorded' });
     },

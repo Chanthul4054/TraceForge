@@ -263,7 +263,9 @@ async fn reference_flow_replays_offline_and_is_verified() {
     // 6. A meaningful parameter is never treated like the cache-buster beside it.
     failed("meaningful-param", &|f| for x in f.iter_mut() { let u = x["url"].as_str().unwrap().replace("cause=load&_=", "cause=sync&_="); x["url"] = json!(u); }, &["query parameter cause: recorded sync, got load"]);
     // 8. A call the recording has no answer for.
-    let r = failed("missing-response", &|f| f.retain(|x| x["url"] != "/api/login?cause=signin"), &["no recorded answer for POST /api/login?cause=…", "nothing was recorded for this method and path"]);
+    let r = failed("missing-response", &|f| f.retain(|x| x["url"] != "/api/login?cause=signin"), &["no recorded answer for POST /api/login?cause=…", "nothing was recorded for this method and path",
+        // Day 8: the step that waits for the removed call says so, where it said "TypeError: Cannot read properties of undefined".
+        "which flow.fixtures.json does not hold: the project's files no longer match each other"]);
     assert_eq!(r["unexpected_requests"][0]["kind"], "unmatched");
     // 10. Two different recorded calls that only redacted values tell apart: neither is served.
     // Both ids come from the fixtures: the twin's follows the last one, and the sign-in's own id depends on how many

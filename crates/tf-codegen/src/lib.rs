@@ -543,7 +543,7 @@ fn spec(report: &Report, start_path: &str, body: &[String], frontend: &BTreeSet<
     s += &format!("export const traceforge = {{ session: {}, trust: {}, coverage: {}, replayVerified: false }};\n", js(&report.session.id), js(report.session.trust), js(report.coverage));
     s += "const fixtures = JSON.parse(readFileSync(join(__dirname, 'flow.fixtures.json'), 'utf8'));\n";
     s += "// A recorded step TraceForge could not turn into code. The test fails here until a person writes the step.\n";
-    s += "const notGenerated = (record: number, why: string): never => { throw new Error(`TraceForge: the step at record ${record} was not generated: ${why}`); };\n";
+    s += "const notGenerated = (record: number, why: string): never => { throw new Error(`TraceForge: the step at record ${record} was not generated: ${why}. Write it by hand in its place in flow.spec.ts (the comment there says what was recorded), or record the flow again; see README.md`); };\n";
     s += "// The application's own files as the recording saw them. Replay passes GET requests for these to the server.\n";
     s += &format!("const frontend = [{}];\n\n", frontend.iter().map(|p| js(p)).collect::<Vec<_>>().join(", "));
     s += "test('recorded flow', async ({ page, baseURL }) => {\n  const tf = await install(page, fixtures, new URL(baseURL!).origin, frontend);\n";
