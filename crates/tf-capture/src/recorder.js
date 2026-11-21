@@ -26,8 +26,9 @@
   //   * before the action, when the pointer rests on, or is pressed on, an element, or focus enters one; or
   //   * after the action, from a queue, one job per task so that input gets a turn in between.
   // A result counts only if the page did not change between the check and the action: a MutationObserver is the
-  // witness. If the page changed, navigated, or the target is gone, the action is reported unresolved. Nothing
-  // is ever checked against another element and nothing is guessed.
+  // witness. For the actions a trusted press produces, "the action" is the moment the press began (A30; see the
+  // pointerdown handler). If the page changed, navigated, or the target is gone, the action is reported
+  // unresolved. Nothing is ever checked against another element and nothing is guessed.
   let pw = null, asked = 0;
   const want = () => { if (!asked) { asked = 1; send({ type: 'engine' }); } };
   if (document.readyState === 'complete') setTimeout(want, 0); else window.addEventListener('load', () => setTimeout(want, 0));
@@ -102,7 +103,7 @@
   const changed = recs => {
     const r = recs && recs[0];
     if (r) lastChange = `${r.type} on <${(r.target.nodeName || '').toLowerCase()}${r.target.id ? '#' + r.target.id : ''}>${r.attributeName ? ' [' + r.attributeName + ']' : ''}`;
-    for (const c of cache.values()) if (c.ahead && !c.used) spec.unused++;
+    for (const c of cache.values()) if (c.ahead && !c.used && !c.held) spec.unused++; // held by a press: it may still serve
     cache.clear();
     for (const j of jobs) j.changed = true;
     if (retries < RETRIES && (hot.pointer || hot.focus) && !quiet) quiet = setTimeout(() => { quiet = 0; retries++; schedule(); }, QUIET_MS);
@@ -233,9 +234,20 @@
     const now = stateOf(el), before = { ...now };
     if ((o.type === 'check' || o.type === 'uncheck') && el.type === 'checkbox') before.checked = !now.checked;
     const own = el.type === 'radio' ? 'checked' : (o.type === 'fill' || o.type === 'select') ? 'value' : null;
+    // A30: the press that produced this action began on a page the check still described. Only the click that
+    // ends the press on the pressed element, and the change of the field the press blurred, and only if the
+    // target's evidence is what it was when the press began. Used once.
+    let atPress = null;
+    if (!ready && e && e.isTrusted) {
+      const p = o.type === 'fill' && e.type === 'change' && document.activeElement !== el ? press && press.field : e.type === 'click' && e.detail > 0 ? released && released.target : null;
+      if (p && p.entry && p.el === el && p.ev === JSON.stringify(o.target)) { ready = atPress = p.entry; p.entry = null; }
+    }
     const drift = ready && differs(ready.state, before, own);
     if (drift) ready = null; // checked ahead on a target that has since changed in a way no mutation record shows
-    if (ready) { o.status = 'verified'; o.locators = ready.list; o.resolve_ms = ready.ms; ready.used = 1; }
+    if (ready) {
+      o.status = 'verified'; o.locators = ready.list; o.resolve_ms = ready.ms; ready.used = 1;
+      if (atPress) { o.at = 'press'; o.ahead = `the press changed the page after the check (${lastChange})`; }
+    }
     // Why nothing was ready, for the record: this is what decides whether the action can still be verified.
     else o.ahead = drift ? `checked ahead, but the target changed since (${drift})` : !pw ? 'the locator engine was not loaded yet' : !SPECULATE ? 'checking ahead is switched off' : checkedOnce.has(el) ? `checked ahead, but the page changed since (${lastChange})` : (hot.pointer === el || hot.focus === el) ? 'the check ahead had not run yet' : 'no pointer or focus signalled this element';
     if (ready) {}
@@ -267,7 +279,28 @@
 
   window.addEventListener('input', e => { const el = origin(e); if (el && el.tagName && isText(el)) dirty.add(el); }, true);
 
-  window.addEventListener('pointerdown', e => { enter = null; intent('pointer', e, true); }, true);
+  // A30's press boundary. A replay resolves a click's target before it presses (DAY8.md 4.2), so the page a check
+  // must describe is the page as it was when the press began. Here, before any page handler, the changes seen so
+  // far are counted, and the checks of the pressed element and of the focused text field are noted if they still
+  // hold, with each one's evidence. What the press then does (a ripple, the blur of the field) cannot void them
+  // for the actions this press produces; anything before it still does. A keyboard or scripted click has no press.
+  let press = null, released = null;
+  const holds = x => { const c = x && pw && cache.get(x); return c && !differs(c.state, stateOf(x), isText(x) ? 'value' : null) ? c : null; };
+  const note = x => { const entry = holds(x); if (entry) entry.held = 1; return entry ? { el: x, entry, ev: JSON.stringify(evidence(x)) } : null; };
+  window.addEventListener('pointerdown', e => {
+    enter = null; press = released = null;
+    if (e.isTrusted && e.button === 0 && e.isPrimary) {
+      const t0 = performance.now();
+      flush();
+      const at = origin(e), el = at && at.closest && (at.closest(ACTIONABLE) || at), f = document.activeElement;
+      press = { target: el && el.tagName ? note(el) : null, field: f && f !== el && f.tagName && isText(f) ? note(f) : null };
+      intent_ms = Math.max(intent_ms, performance.now() - t0); // reported as an intent handler's time
+    }
+    intent('pointer', e, true);
+  }, true);
+  // The click that ends the press follows its pointer-up in the same task; a later click is not the press's.
+  window.addEventListener('pointerup', () => { const p = released = press; press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
+  window.addEventListener('pointercancel', () => { press = released = null; }, true);
 
   window.addEventListener('click', e => {
     const at = origin(e);

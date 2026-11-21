@@ -82,7 +82,8 @@ pub struct Action {
     /// What the target was when the action happened, captured in the event handler.
     #[serde(default)]
     pub target: Option<Target>,
-    /// Why no verified locator was ready when the action happened. Empty when one was.
+    /// Why no verified locator was ready when the action happened. Empty when one was, except when it was verified
+    /// at the start of the action's press: then what the press changed.
     #[serde(default)]
     pub ahead: String,
     /// Filled together with `resolution`. Empty while pending and when unresolved.
@@ -122,7 +123,8 @@ pub enum Resolution {
     /// Not known yet. Never present in a finalised session.
     #[default]
     Pending,
-    /// The engine generated the locators and resolved them against the page exactly as it was at the action.
+    /// The engine generated the locators and resolved them against the page exactly as it was at the action, or,
+    /// for an action a press produced, as it was when that press began (`when` says which).
     /// `resolve_ms`: engine time on the page's thread. `queued_ms`: wait between the action and that work
     /// (zero when it was done before the action).
     Verified { when: ResolvedWhen, resolve_ms: f32, queued_ms: f32 },
@@ -136,6 +138,11 @@ pub enum Resolution {
 pub enum ResolvedWhen {
     /// While the pointer rested on, or focus was in, the element; the page did not change before the action.
     BeforeAction,
+    /// Checked ahead, and still true when the trusted press that produced the action began (pointer-down, before
+    /// any page handler); the press itself then changed the page. The locator matched only the target on the page
+    /// as it was when the press began, which is the page a replay resolves the target against before it presses.
+    /// It is not a claim that the locator stayed unique through the press's own changes (DESIGN.md A30).
+    AtPressStart,
     /// From the queue after the action; the page had not changed since the action.
     AfterAction,
 }

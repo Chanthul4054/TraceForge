@@ -187,7 +187,7 @@ async fn main() -> ExitCode {
                 println!("the recorder could not keep up: the browser was made to wait {} ms in total; {} response bodies could not be held and are not recorded", o.stats.backpressure_ms, o.stats.bodies_overloaded);
             }
             let s = &o.stats;
-            println!("{} actions: locator verified before the action for {}, after it for {}, unresolved for {}", s.actions, s.locators_before, s.locators_after, s.locators_unresolved);
+            println!("{} actions: locator verified before the action for {}, at the start of its press for {}, after it for {}, unresolved for {}", s.actions, s.locators_before, s.locators_at_press, s.locators_after, s.locators_unresolved);
             println!("  slowest: recorder's own event handler {:.2} ms; locator resolution {:.0} ms of the page's thread; wait in the resolver's queue {:.0} ms; input held up {:.0} ms", s.capture_ms_max.max(s.intent_ms_max), s.locator_ms_max, s.locator_queue_ms_max, s.input_delay_ms_max);
             for note in o.locator_notes.iter().take(20) {
                 println!("  {note}");

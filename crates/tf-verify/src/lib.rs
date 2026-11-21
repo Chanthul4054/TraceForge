@@ -153,7 +153,7 @@ pub fn judge(gen: &Value, log: &[Value], run: &Run) -> Report {
     let generated = list(gen, "generated_actions");
     for a in &generated {
         let n = &a["step"];
-        let entry = json!({"step": n, "record": a["seq"], "action": a["action"], "locator": a["locator"]});
+        let entry = json!({"step": n, "record": a["seq"], "action": a["action"], "locator": a["locator"], "locator_verified": a["locator_verified"]});
         let Some(last) = of("step").filter(|e| e["step"] == *n).last() else {
             r.missing_actions.push(plus(entry, "reason", json!("the replay stopped before this step")));
             continue;

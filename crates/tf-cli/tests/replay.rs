@@ -905,6 +905,7 @@ async fn independent_reference_application() {
     })
     .await
     .unwrap();
+    println!("handlers (A29, 2 ms): capturing {:.2} ms max, intent {:.2} ms max (the press's own work included); verified at the start of a press {}", o.stats.capture_ms_max, o.stats.intent_ms_max, o.stats.locators_at_press);
     let recorded_api_calls = std::fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains(" /")).count();
     let recorded_unexpected = frontend_hits()["unexpected"].as_u64().unwrap();
     drop(api); // the API is gone from here on
@@ -960,6 +961,13 @@ async fn independent_reference_application() {
     // Whatever the replay's verdict, nothing may have reached where the API was, or asked the file server for anything but files.
     assert_eq!(trap.hits(), 0, "port 3001 was contacted: {:?}", trap.said());
     assert_eq!(after["unexpected"].as_u64().unwrap(), recorded_unexpected, "the file server was asked for something that is not a file or a page: {}", after["last"]);
+    // A30's press boundary (Day 8): every action of this flow has a verified locator, and the generated test passes
+    // with the API stopped. The reports say which steps were verified on the page as it was when their press began.
+    let at_press = actions.iter().filter(|a| matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::AtPressStart, .. })).count();
+    let reported = |v: &Value, k: &str| v[k].as_array().unwrap().iter().filter(|s| s["locator_verified"] == "at_press_start").count();
+    println!("verified at the start of their press: {at_press} of {}", actions.len());
+    assert_eq!((gen["status"].as_str(), r["status"].as_str()), (Some("complete"), Some("passed")), "{text}");
+    assert!(at_press > 0 && reported(&gen, "generated_actions") == at_press && reported(&r, "executed_actions") == at_press, "{at_press} {gen} {r}");
     scan_dir(&project);
     drop(files);
 }
@@ -1056,6 +1064,9 @@ async fn independent_reference_payment_flow() {
     })
     .await
     .unwrap();
+    println!("handlers (A29, 2 ms): capturing {:.2} ms max, intent {:.2} ms max (the press's own work included); verified at the start of a press {}", o.stats.capture_ms_max, o.stats.intent_ms_max, o.stats.locators_at_press);
+    // A recording that did not end normally measures nothing: fail rather than pass on its empty verdicts.
+    assert_eq!(o.reason, EndReason::Stopped, "the recording ended as {:?} after {} records", o.reason, o.records);
     let api_log = std::fs::read_to_string(&log).unwrap();
     let recorded_unexpected = frontend_hits()["unexpected"].as_u64().unwrap();
     drop(api);

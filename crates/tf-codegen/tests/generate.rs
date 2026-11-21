@@ -148,7 +148,7 @@ fn t01_simple_complete_session() {
     assert_eq!(serde_json::from_str::<Value>(file(&g, "package.json")).unwrap()["devDependencies"]["@playwright/test"], "1.65.1", "the version whose engine checked the locators");
     let report: Value = serde_json::from_str(file(&g, REPORT)).unwrap();
     assert_eq!((&report["status"], &report["replay_verified"], &report["session"]["trust"]), (&json!("complete"), &json!(false), &json!("finalized")));
-    assert_eq!(report["generated_actions"], json!([{"step": 1, "seq": 3, "action": "click", "locator": "getByRole('button', { name: 'Save' })", "waits_for": [1], "note": ""}]));
+    assert_eq!(report["generated_actions"], json!([{"step": 1, "seq": 3, "action": "click", "locator": "getByRole('button', { name: 'Save' })", "locator_verified": "before_action", "waits_for": [1], "note": ""}]));
     playwright_accepts(&g, "t01");
 }
 

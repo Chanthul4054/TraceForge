@@ -125,8 +125,9 @@ pub struct Stats {
     /// Body copies that had to wait for room in the body budget, and those that never got it.
     pub body_budget_waits: usize,
     pub bodies_overloaded: usize,
-    /// Actions whose locator was verified before the action, after it, and not at all.
+    /// Actions whose locator was verified before the action, at the start of the action's press, after it, and not at all.
     pub locators_before: usize,
+    pub locators_at_press: usize,
     pub locators_after: usize,
     pub locators_unresolved: usize,
     /// Slowest locator resolution (engine time on the page's thread) and longest wait in the resolver's queue, in ms.

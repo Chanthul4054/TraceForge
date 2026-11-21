@@ -47,6 +47,9 @@ pub struct Step {
     pub action: String,
     /// The verified locator the step uses, as Playwright code.
     pub locator: String,
+    /// The page the locator was verified against: as it was before the action, when the action's press began
+    /// (the press then changed it; DESIGN.md A30), or after the action.
+    pub locator_verified: Option<ResolvedWhen>,
     /// Fixture ids the step waits for: the calls the recording attributes to this action with confidence.
     pub waits_for: Vec<usize>,
     pub note: String,
@@ -434,7 +437,8 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
                         // same element, then waits (bounded) for the answers the recording attributes to the action.
                         let target = a.target.as_ref().map_or("null".to_string(), |t| separators(serde_json::to_string(t).unwrap()));
                         body.push(format!("  await test.step({}, () => tf.step({{ step: {n}, record: {}, waits: {ids:?} }}, page.locator({}), el => el{call}, {target}));", js(&format!("{n} {what} {}", l.code)), r.seq, js(&l.selector)));
-                        generated.push(Step { step: n, seq: r.seq, action: what, locator: l.code.clone(), waits_for: ids, note });
+                        let locator_verified = match a.resolution { Resolution::Verified { when, .. } => Some(when), _ => None };
+                        generated.push(Step { step: n, seq: r.seq, action: what, locator: l.code.clone(), locator_verified, waits_for: ids, note });
                     }
                 }
             }

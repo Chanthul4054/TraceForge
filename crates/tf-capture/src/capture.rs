@@ -202,6 +202,9 @@ struct PageMessage {
     queued_ms: f64,
     #[serde(default)]
     ahead: String,
+    /// `press`: the check ahead was verified as the page was when the action's press began.
+    #[serde(default)]
+    at: String,
     #[serde(default)]
     runs: u64,
     #[serde(default)]
@@ -260,6 +263,7 @@ fn report(action: u64, resolution: &Resolution, stats: &mut Stats) -> Vec<Event>
         Resolution::Verified { when, resolve_ms, queued_ms } => {
             match when {
                 ResolvedWhen::BeforeAction => stats.locators_before += 1,
+                ResolvedWhen::AtPressStart => stats.locators_at_press += 1,
                 ResolvedWhen::AfterAction => stats.locators_after += 1,
             }
             stats.locator_ms_max = stats.locator_ms_max.max(*resolve_ms as f64);
@@ -349,7 +353,8 @@ impl Actions {
                     self.awaiting.insert(msg.id, self.next_id + 1);
                     (vec![], Resolution::Pending)
                 } else {
-                    settle(&msg.status, msg.locators, &msg.reason, ResolvedWhen::BeforeAction, msg.resolve_ms, 0.0)
+                    let when = if msg.at == "press" { ResolvedWhen::AtPressStart } else { ResolvedWhen::BeforeAction };
+                    settle(&msg.status, msg.locators, &msg.reason, when, msg.resolve_ms, 0.0)
                 };
                 let notes = report(self.next_id + 1, &resolution, &mut net.stats);
                 self.next_id += 1;
