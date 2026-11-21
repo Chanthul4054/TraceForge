@@ -2,6 +2,8 @@
 
 Date: 2026-11-20. Branch `development`. Starting checkpoint `0ef4462` (Day 7). The Day 5, Day 6, Day 7 and job-object reports are not edited. Nothing was pushed.
 
+*Addendum, 2026-11-21: section 4.6 was approved with A30 reworded by the project owner, and the rule is implemented. See the addendum at the end. Sections 1 to 12 are left as written on 2026-11-20.*
+
 ## 1. Objective and outcome
 
 The objective was demonstrable engineering progress on security and usability, plus bounded research. In short:
@@ -439,3 +441,69 @@ Applied to `crates/tf-capture/src/recorder.js`, unchanged since `6da1ade` and id
    window.addEventListener('click', e => {
      const at = origin(e);
 ```
+
+## Addendum, 2026-11-21: the press-start rule, approved and implemented
+
+**Decision.** The project owner approved section 4.6 on 2026-11-21 and supplied A30's wording (DESIGN.md A30, rev 17). Where sections 1 to 12 say that the rule is not implemented or that A30 is unchanged, this addendum supersedes them. Their measurements stand as recorded.
+
+### What was built (`204b54c`)
+
+**The rule** (`crates/tf-capture/src/recorder.js`), as in section 4.4. It differs from the appendix's prototype only in being stricter:
+
+- A fill is verified at the press only if all of these hold:
+  - the field's own evidence is unchanged too (the prototype compared evidence for clicks only);
+  - its `change` event is trusted;
+  - the field no longer has the focus when that event fires.
+- A click must be a trusted `click` with `detail` > 0, dispatched before the next task after its pointer-up. The press must be the primary pointer's left button.
+- Each check noted at a press serves at most one action.
+- A check held by a press is not counted as "unused" when the press's own changes clear the cache.
+- There is no switch: the rule is on. The engine runs no more often than before.
+
+**The evidence boundary is reported,** as A30 now requires:
+
+- **Session:** `resolution.when` gains a third value, `at_press_start`, beside `before_action` and `after_action`. The action's `ahead` says what the press changed, e.g. "the press changed the page after the check (attributes on <span> [class])".
+- **`traceforge record`:** its summary now reads "locator verified before the action for N, at the start of its press for N, after it for N, unresolved for N".
+- **`traceforge-report.json`:** every generated step has `locator_verified`.
+- **`traceforge-replay.json`:** every executed, verified, failed or missing action carries the same field.
+
+**What "verified" now means (A30):**
+
+- A locator verified at the start of a press is not a claim that it stayed unique through every change the press caused.
+- It is a claim that the target was verified against the page as it was where the replay resolves the target.
+- The generated step resolves the target strictly (exactly one element), proves it is the recorded element, then acts on that same element. The press's own changes cannot redirect it.
+- Case 2 below is the difference made concrete.
+
+**Compatibility.**
+
+- Section 4.6 point 7 said the session format would not change. Reporting the boundary needed one new value.
+- Sessions recorded before this commit read as before.
+- A session holding `at_press_start` cannot be read by a TraceForge build older than this commit.
+- Generated code is unchanged. Each report gains one field.
+
+### Tests
+
+| Test | Result |
+|---|---|
+| `cargo test -p tf-capture --test press` (new): the nine cases of section 4.5, plus a script clicking the button from the press's own pointer-up, plus a press with no effect | Written first, it failed on the recorder at `2784bbe` at case 1 (verified after the action, not at the press). It passes with the rule. **Verified at the press:** the ripple (1); the twin the press reveals, unique when the press began (2); the checkbox (8); both the fill and the click when a press ends a fill (9); the press's own click after the script's (10). **Refused:** a target the press renames (3: the queued check then gave "Paying"); a change before the press (4: "Pay" never used, `locator('[id="t"]')` instead); a keyboard click (5); a press released on another button (6); the script's click (10: not taken from the press; a check the resolver made during the press verified it before the action, under the rule before). For a target replaced by the press (7), Chrome dispatched no click. A press with no effect (11) is verified before the action, as before. Slowest capturing handler 0.40 ms; slowest intent handler, the press's work included, 0.50 ms. A29 is asserted for every action |
+| Rest of `tf-capture`: resolver, mutation, locators, actions, capture, backpressure, browser, cdp, unit tests | all pass, unchanged |
+| `tf-codegen` `t01` | its exact report now includes `"locator_verified": "before_action"` |
+| Workflow 1. It now asserts `complete`, `passed`, and that both reports name the steps verified at the press | **4 of 4 runs:** 13 of 13 verified (3 before the action, 10 at the start of their press), `complete`, verify `passed` with the API stopped, 12 of 12 fixtures served, 13 of 13 targets proven, 0 connections to port 3001. Handlers (run 4): capturing 0.30 ms, intent 1.00 ms at most |
+| Workflow 2. It now fails if the recording did not end normally | **3 of 4 runs:** 8 of 10 verified (2 before, 6 at the press), as the prototype gave. Steps 5 and 6 are not generated: the search field and the contact row, both "the target was removed before it could be verified", neither a press effect. 4 of 4 targets proven in the generated replay. The diagnostic still `failed`, as on Day 7 (9 of 10 served, 1 missing). 0 connections to port 3001. Handlers: capturing 0.40 to 0.50 ms, intent 0.70 to 0.80 ms at most. **Run 1 stalled**, see below |
+| Full workspace suite | **220 passed, 0 failed, 11 ignored** (`cargo test --workspace --no-fail-fast`, after the reference runs, before the commit). Day 8 had 219 tests run; this adds the press test. The A29 timing test that failed once on Day 8 passed |
+| Clippy, format | `cargo clippy --workspace --all-targets`: the same 16 warnings as Day 8, one moved from `network.rs:427` to `:428` by the added `Stats` field; none in this change. `cargo fmt --all -- --check`: 923 differences (899 at `2784bbe`): 14 in the new `press.rs` and 1 in `replay.rs`, written in the existing style; 9 because rustfmt reports the unchanged `tests/common/mod.rs` once more for each test file that includes it (7 now, 6 before). `cargo fmt` not run |
+
+**The stalled run.**
+
+- What happened: Chrome stopped answering about a second after the first page load, before any input event, and so before the new code runs. The first `/checkAuth` call was served but never recorded.
+- How it ended: the recording ended as `browser_unresponsive` 1,500 s after it started, with 0 actions.
+- The test then passed on empty verdicts, which is why it now checks the end reason.
+- Context: it was the first workflow-2 run straight after workflow 1. The same stall was seen at sign-in on 2026-11-20, with the recorder before this change.
+- **Cause not proven.** Why the end took 1,500 s rather than A21's 15 s was not investigated.
+
+### Still not covered
+
+- **A tap:** the click after a tap can arrive a task after its pointer-up (seen in one of two runs, section 4.2). It is refused and falls back to the rule before. Not tested with touch input.
+- **A click on a label's text:** the press lands on the label and the click on its control. That is a mismatched target, so it is refused.
+- **Unchanged:** the non-semantic `<li>` and the search field (section 4.7); shadow roots attached after a check (DAY2.md).
+- **A13:** page load and per-call overhead with the rule are not measured, because A13 is still BLOCKED (section 7). The rule adds work only to the pointer-down handler.
+- **The workflow-2 stall:** not diagnosed.
