@@ -16,7 +16,7 @@ use tf_capture::browser::chrome_path;
 use tf_capture::testkit::{seeds, temp_root, Page, Server};
 use tf_model::*;
 use tf_redact::{b64, pct, Redactor};
-use traceforge::record::{record, RecordOptions};
+use traceforge::record::{record, Live, RecordOptions};
 use traceforge::session::{FileStore, SessionStore};
 
 fn modules() -> PathBuf {
@@ -869,8 +869,7 @@ async fn independent_reference_application() {
     // ── Record: a person signing in, moving between pages, adding a bank account, reading lists, dismissing a notification ──
     let has = |sel: &str| format!("!!document.querySelector('{sel}')");
     let diag = std::env::var_os("TF_DIAG").is_some(); // see diag.js
-    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
-        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa"), limits: Default::default(), write_delay: Duration::ZERO }, |live| reference_drive(live, "reference workflow 1 (bank account)", |p| async move {
         // A desktop-sized window, the size the replay will have: below it the app folds its side menu away.
         p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
         p.wait_for(&has("#username")).await;
@@ -902,7 +901,7 @@ async fn independent_reference_application() {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         if diag { println!("=== diagnosis ===
 {}", serde_json::to_string_pretty(&p.eval("window.__diag").await).unwrap()); }
-    })
+    }))
     .await
     .unwrap();
     println!("handlers (A29, 2 ms): capturing {:.2} ms max, intent {:.2} ms max (the press's own work included); verified at the start of a press {}", o.stats.capture_ms_max, o.stats.intent_ms_max, o.stats.locators_at_press);
@@ -989,6 +988,58 @@ fn rwa_up(name: &str) -> (Proc, Proc, PathBuf) {
     (api, files, log)
 }
 
+/// A reference workflow's drive within the testkit's drive deadline (`DRIVE_BUDGET`): every helper in it shares that
+/// deadline, and when it passes the test fails and says so.
+async fn reference_drive<F: Future<Output = ()>>(live: Live, what: &str, steps: impl FnOnce(Page) -> F) {
+    let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+    p.clone().drive(what, steps(p)).await
+}
+
+/// Day 9, phase 0: the drive deadline of both reference workflows, made to pass mid-workflow by shortening it with
+/// `TF_DRIVE_BUDGET_MS` (a deliberately failed run, not a stall). Each workflow runs as a child test process: it must
+/// fail and say that the overall drive deadline expired; nothing it started may still run after it ends; a process
+/// this test started outside it must survive.
+/// `cargo test -p tf-cli --test replay reference_drive_deadline -- --ignored --nocapture`
+#[test]
+#[ignore = "needs reference/rwa built; run alone"]
+fn reference_drive_deadline_fails_the_workflow_and_leaves_nothing_running() {
+    let bystander = Proc(Command::new("node").args(["-e", "setInterval(() => {}, 1000)"]).spawn().unwrap());
+    let dir = temp_root("replay-rwa-deadline");
+    for name in ["independent_reference_application", "independent_reference_payment_flow"] {
+        let started = Instant::now();
+        // A file, not a pipe: a process that outlived the run and inherited a pipe would hold it open.
+        let log = dir.join(format!("{name}.txt"));
+        let file = std::fs::File::create(&log).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--ignored", "--nocapture"]).env("TF_DRIVE_BUDGET_MS", "8000")
+            .stdout(Stdio::from(file.try_clone().unwrap())).stderr(Stdio::from(file)).spawn().unwrap();
+        let mut seen: Vec<OsProcess> = Vec::new();
+        while child.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(120) {
+                let _ = child.kill();
+                panic!("{name}: still running after 120 s with an 8 s drive deadline");
+            }
+            for p in descendants(child.id()).0 { if !seen.contains(&p) { seen.push(p); } }
+        }
+        let (code, took, text) = (child.wait().unwrap().code(), started.elapsed(), std::fs::read_to_string(&log).unwrap());
+        // Prefixed: an unprefixed "test result: FAILED" would read as this binary's own result.
+        let said: Vec<String> = text.lines().filter(|l| l.contains("testkit:") || l.trim_start().starts_with("chain:") || l.trim_start().starts_with('>') || l.contains("test result")).map(|l| format!("  child| {l}")).collect();
+        println!("{name}: exit {code:?} after {took:?}; {} processes seen while it ran\n{}", seen.len(), said.join("\n"));
+        assert!(code != Some(0) && text.contains("test result: FAILED"), "{name}: the run was meant to fail:\n{text}");
+        assert!(text.contains("the overall drive deadline expired after") && text.contains("(budget 8.0 s): reference workflow"), "{name}:\n{text}");
+        assert!(!text.contains("s3cret"), "{name}: the password typed in the workflow is in what it printed");
+        assert!(seen.iter().any(|p| p.role == "browser") && seen.iter().filter(|p| p.role.starts_with("node")).count() >= 2, "{name}: the browser and both servers were running: {seen:#?}");
+        let mut alive = still_running(&seen).0;
+        for _ in 0..20 {
+            if alive.is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(250));
+            alive = still_running(&seen).0;
+        }
+        assert!(alive.is_empty(), "{name}: left running after the failed run: {alive:#?}");
+        assert!(http_get(3000, "/").is_none() && http_get(3001, "/checkAuth").is_none(), "{name}: something still serves on port 3000 or 3001");
+        assert!(tf_capture::testkit::pid_alive(bystander.0.id()), "{name}: a process this test owns, outside the failed run, was ended");
+    }
+}
+
 /// Signs in as the seeded user, as a person would, and waits for the home page with its list.
 async fn sign_in(p: &Page) {
     person_types(p, "#username", "Heath93").await;
@@ -1038,8 +1089,7 @@ async fn independent_reference_payment_flow() {
     let frontend_hits = || -> Value { serde_json::from_str(http_get(3000, "/__hits").unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
     let has = |sel: &str| format!("!!document.querySelector('{sel}')");
     let diag = std::env::var_os("TF_DIAG").is_some(); // see diag.js
-    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa-pay"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
-        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: "http://localhost:3000/".into(), data_dir: temp_root("replay-rwa-pay"), limits: Default::default(), write_delay: Duration::ZERO }, |live| reference_drive(live, "reference workflow 2 (payment)", |p| async move {
         p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
         p.wait_for(&has("#username")).await;
         if diag { p.eval(include_str!("diag.js")).await; }
@@ -1061,7 +1111,7 @@ async fn independent_reference_payment_flow() {
         p.wait_for(&format!("location.pathname === '/' && {}", has("[data-test^=transaction-item]"))).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         if diag { println!("=== diagnosis ===\n{}", serde_json::to_string_pretty(&p.eval("window.__diag").await).unwrap()); }
-    })
+    }))
     .await
     .unwrap();
     println!("handlers (A29, 2 ms): capturing {:.2} ms max, intent {:.2} ms max (the press's own work included); verified at the start of a press {}", o.stats.capture_ms_max, o.stats.intent_ms_max, o.stats.locators_at_press);

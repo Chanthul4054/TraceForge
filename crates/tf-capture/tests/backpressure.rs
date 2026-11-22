@@ -164,7 +164,8 @@ async fn body_that_finds_no_room_is_marked_not_dropped() {
     tokio::time::sleep(Duration::from_millis(600)).await; // its record is now queued, holding its room
     let asked = Instant::now();
     r.page.eval("window.second = fetch('/api/blob?i=2&size=1500000&tag=second').then(r => r.text()).then(t => t.length); 1").await;
-    let got = r.page.eval("window.second").await.as_u64().unwrap();
+    // The page waits for the copy limit by design: wait as long as the bound asserted below, not the default budget.
+    let got = r.page.eval_within("window.second", Duration::from_secs(40)).await.as_u64().unwrap();
     let waited = asked.elapsed();
     let (log, stats) = r.end().await;
     let find = |tag: &str| blobs(&log).into_iter().find(|(e, _)| e.url.contains(tag)).unwrap();
