@@ -1,0 +1,38 @@
+# GitGuardian: synthetic values the tests need. None is a real credential.
+# The redactor's tests must hold secret-shaped strings to prove they are caught; the reference workflows sign in
+# with the public demo user of cypress-io/cypress-realworld-app. Matches are listed one by one, never whole paths,
+# so a real secret added to these files is still reported.
+version: 2
+secret:
+  ignored_matches:
+    # crates/tf-redact/src/lib.rs: values the redactor's tests must recognise as secrets
+    - name: tf-redact test, synthetic session id
+      match: session-8NnQy36xaMtB8NnQy36xaMtB
+    - name: tf-redact test, synthetic key
+      match: prod-key-3f2a9c1e7b4d4e8a9c2f1a5b7d3e9f60
+    - name: tf-redact test, synthetic key hex part
+      match: 3f2a9c1e7b4d4e8a9c2f1a5b7d3e9f60
+    - name: tf-redact test, synthetic UUID
+      match: 3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60
+    - name: tf-redact test, synthetic API key
+      match: api-key-8NnQy36xaMtB1234
+    - name: tf-redact test, synthetic auth token
+      match: auth_token_8NnQy36xaMtB1234
+    - name: tf-redact test, synthetic user secret
+      match: user-secret-8NnQy36xaMtB1234
+    - name: tf-redact test, synthetic token
+      match: 8NnQy36xaMtB-W0NefbvUhE5h
+    - name: tf-redact test, synthetic GitHub-shaped token
+      match: ghp_0123456789abcdefghijABCDEFGHIJ
+    - name: tf-redact test, synthetic Stripe-shaped key
+      match: sk_live_abcdefgh12345678
+    - name: tf-redact test, synthetic value S
+      match: S3cr3t-Value_0123456789abcdef
+    # crates/tf-codegen/tests/generate.rs: a fake token the test checks is redacted
+    - name: tf-codegen test, synthetic token
+      match: tok_Zq81LmNp04XyTvB7
+    # crates/tf-cli/tests/replay.rs
+    - name: replay test, synthetic secret
+      match: tfSynthetic-7f3a9c-Q2xVb8
+    - name: cypress-realworld-app public demo password
+      match: s3cret
