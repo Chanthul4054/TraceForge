@@ -1,0 +1,15 @@
+[package]
+name = "tf-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
+
+[dev-dependencies]
+tf-capture.workspace = true
+# The tests list processes (Toolhelp); the library does not.
+windows-sys = { version = "0.59", features = ["Win32_System_Diagnostics_ToolHelp"] }

@@ -79,6 +79,11 @@ impl Browser {
             let to_browser = File::from_raw_handle(to_w as _);
             let from_browser = File::from_raw_handle(from_r as _);
 
+            // No password manager in the throwaway profile. After a sign-in Chrome offers to save the password, and for a
+            // password it knows from a breach it shows a dialog that swallows every input to the page: the page being
+            // recorded stops responding, invisibly when headless. Nothing is worth saving in a profile that is deleted.
+            let _ = std::fs::create_dir_all(profile.dir().join("Default"));
+            let _ = std::fs::write(profile.dir().join("Default").join("Preferences"), r#"{"credentials_enable_service":false,"profile":{"password_manager_enabled":false,"password_manager_leak_detection":false}}"#);
             let mut cmd = Command::new(chrome);
             cmd.arg("--remote-debugging-pipe")
                 .arg(format!("--remote-debugging-io-pipes={},{}", to_r as usize, from_w as usize))

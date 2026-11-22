@@ -42,6 +42,9 @@ struct Inner {
     closed: Arc<AtomicBool>,
 }
 
+/// Default bound of the event queue between the pipe reader and its consumer.
+pub const EVENT_QUEUE: usize = 8192;
+
 #[derive(Clone)]
 pub struct Cdp(Arc<Inner>);
 
@@ -59,11 +62,18 @@ impl Drop for Slot {
 impl Cdp {
     /// Take both pipe ends. Returns the client and the stream of events (messages without an id).
     /// The stream ends when the browser goes away.
-    pub fn connect(mut to_browser: File, mut from_browser: File) -> (Cdp, mpsc::UnboundedReceiver<Value>) {
+    pub fn connect(to_browser: File, from_browser: File) -> (Cdp, mpsc::Receiver<Value>) {
+        Self::connect_with(to_browser, from_browser, EVENT_QUEUE)
+    }
+
+    /// `event_queue`: how many events may wait for the consumer. When it is full the reader stops reading the
+    /// pipe, which also holds back replies to calls: the browser side queues, nothing is dropped.
+    /// A caller that keeps the receiver must drain it, or close or drop it: then events are discarded and
+    /// calls keep working.
+    pub fn connect_with(mut to_browser: File, mut from_browser: File, event_queue: usize) -> (Cdp, mpsc::Receiver<Value>) {
         let pending: Pending = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
-        // shortcut: unbounded event queue; bound it if a soak shows the consumer falling behind.
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(event_queue.max(1));
         let (out_tx, out_rx) = std_mpsc::channel::<Vec<u8>>();
 
         std::thread::spawn(move || {
@@ -78,7 +88,7 @@ impl Cdp {
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 1 << 16];
             let mut acc: Vec<u8> = Vec::new();
-            'read: loop {
+            loop {
                 let n = match from_browser.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
@@ -99,9 +109,9 @@ impl Cdp {
                                 } // else: reply to a call that timed out or was cancelled
                             }
                             None => {
-                                if events_tx.send(msg).is_err() {
-                                    break 'read;
-                                }
+                                // Waits while the queue is full. If nobody listens any more the event is
+                                // dropped, but reading goes on: calls still need their replies.
+                                let _ = events_tx.blocking_send(msg);
                             }
                         }
                     }

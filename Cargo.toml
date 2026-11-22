@@ -12,8 +12,12 @@ license = "Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
 tf-model = { path = "crates/tf-model" }
 tf-redact = { path = "crates/tf-redact" }
 tf-analyze = { path = "crates/tf-analyze" }
 tf-capture = { path = "crates/tf-capture" }
+tf-store = { path = "crates/tf-store" }
+tf-codegen = { path = "crates/tf-codegen" }
+tf-verify = { path = "crates/tf-verify" }

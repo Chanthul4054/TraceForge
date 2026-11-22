@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use tf_capture::browser::{chrome_path, Browser};
 use tf_capture::cdp::{Cdp, CdpError};
 use tf_capture::testkit::{pid_alive, resume, suspend, temp_root};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
-fn connect(name: &str) -> (Browser, Cdp, UnboundedReceiver<serde_json::Value>) {
+fn connect(name: &str) -> (Browser, Cdp, Receiver<serde_json::Value>) {
     let mut b = Browser::launch(&chrome_path().unwrap(), true, &temp_root(name)).unwrap();
     let (cdp, events) = Cdp::connect(b.to_browser.take().unwrap(), b.from_browser.take().unwrap());
     (b, cdp, events)

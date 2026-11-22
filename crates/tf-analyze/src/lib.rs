@@ -28,6 +28,130 @@ fn endpoint(e: &Exchange) -> String {
     format!("{} {}", e.method, e.url.split(['?', '#']).next().unwrap_or(""))
 }
 
+/// An API response the page received whose body is not in the recording. A hermetic test generated from
+/// this session could not answer that request, so generation must refuse or flag it, never skip it silently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blocker {
+    pub seq: u64,
+    pub method: String,
+    pub url: String,
+    pub reason: String,
+}
+
+/// Why this exchange has no replayable fixture, or `None` if it has one or needs none.
+pub fn replay_blocker(e: &Exchange) -> Option<String> {
+    // No status, or cut off before the page got anything: the page never saw a response to reproduce.
+    if !is_api(e) || e.status.is_none() || matches!(e.completion, Completion::Redirect | Completion::CancelledBeforeResponse) {
+        return None;
+    }
+    match &e.body {
+        BodyState::Captured => None,
+        BodyState::SkippedStreaming => Some("streaming response: passed through, not recorded".into()),
+        BodyState::SkippedDownload => Some("file download: passed through, not recorded".into()),
+        BodyState::SkippedBinary => Some("binary response: not recorded".into()),
+        BodyState::TooLarge => Some("response larger than the recording limit".into()),
+        BodyState::Unavailable { reason } => Some(format!("body could not be recorded ({reason})")),
+        BodyState::NotRecorded | BodyState::NoResponse => Some("no body recorded".into()),
+    }
+}
+
+pub fn replay_blockers(records: &[Record]) -> Vec<Blocker> {
+    records.iter().filter_map(|r| match &r.event {
+        Event::Exchange(e) => replay_blocker(e).map(|reason| Blocker { seq: r.seq, method: e.method.clone(), url: e.url.clone(), reason }),
+        _ => None,
+    }).collect()
+}
+
+/// Every recorded step a generated test could not perform as recorded, as (record seq, reason): an action with
+/// no verified locator (unresolved, or never settled), and an interaction the recorder saw but does not record.
+/// Generation must stop or mark each of these for a person; a test that left them out would pass while
+/// doing something other than what was recorded.
+pub fn step_blockers(records: &[Record]) -> Vec<(u64, String)> {
+    records.iter().filter_map(|r| match &r.event {
+        Event::Action(a) if a.locator().is_none() => Some((r.seq, match &a.resolution {
+            Resolution::Unresolved { reason } => format!("{:?} has no verified locator: {reason}", a.action),
+            Resolution::Pending => format!("{:?} has no verified locator: it was never checked", a.action),
+            Resolution::Verified { .. } => format!("{:?} has no verified locator", a.action),
+        })),
+        Event::Warning { code: WarningCode::UnsupportedFeature, detail } => Some((r.seq, format!("not recorded: {detail}"))),
+        _ => None,
+    }).collect()
+}
+
+/// A part of a request that the page makes up anew on every call, so replay must not compare its value.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Volatile {
+    /// `query` or `body`.
+    pub place: &'static str,
+    /// The query parameter's name, or the JSON pointer of the body field.
+    pub name: String,
+    pub recorded: String,
+    /// The evidence, for a person reading the fixture.
+    pub why: String,
+}
+
+/// How long before its request a clock value may have been read, and how far the two clocks may disagree.
+pub const CLOCK_BEFORE_MS: f64 = 5_000.0;
+pub const CLOCK_AFTER_MS: f64 = 1_000.0;
+
+/// Volatile parts of each API request, by record seq. Deliberately narrow: a value is volatile only if it is
+/// the wall clock (epoch milliseconds or seconds) at the moment of its own request, and no earlier response
+/// handed that value to the page (then it is data the page echoes, and replay reproduces it exactly).
+/// Everything else is compared as recorded.
+pub fn volatile(records: &[Record]) -> std::collections::BTreeMap<u64, Vec<Volatile>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut answers: Vec<&str> = Vec::new(); // response bodies seen so far
+    for r in records {
+        let Event::Exchange(e) = &r.event else { continue };
+        if is_api(e) {
+            let clock = |v: &str| -> Option<String> {
+                let scale = match v.len() { 13 => 1.0, 10 => 1000.0, _ => return None };
+                if !v.bytes().all(|b| b.is_ascii_digit()) || answers.iter().any(|a| a.contains(v)) {
+                    return None;
+                }
+                let before = r.wall_ms - v.parse::<f64>().ok()? * scale;
+                // A value in seconds was rounded down by up to a second.
+                (-CLOCK_AFTER_MS..=CLOCK_BEFORE_MS + scale).contains(&before).then(|| format!("its value is the clock when the request was made ({before:.0} ms before the request started); the page makes it anew on every call"))
+            };
+            let mut found = Vec::new();
+            let query: Vec<(&str, &str)> = e.url.split('#').next().unwrap_or("").split_once('?').map_or("", |x| x.1).split('&').filter_map(|p| p.split_once('=')).collect();
+            for (name, value) in &query {
+                // A name used twice cannot be told apart at replay: left exact.
+                if query.iter().filter(|q| q.0 == *name).count() == 1 {
+                    if let Some(why) = clock(value) {
+                        found.push(Volatile { place: "query", name: name.to_string(), recorded: value.to_string(), why });
+                    }
+                }
+            }
+            if let Some(body) = e.req_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
+                let from = found.len();
+                let mut stack = vec![(String::new(), &body)];
+                while let Some((at, v)) = stack.pop() {
+                    match v {
+                        serde_json::Value::Object(m) => stack.extend(m.iter().map(|(k, v)| (format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), v))),
+                        serde_json::Value::Array(a) => stack.extend(a.iter().enumerate().map(|(i, v)| (format!("{at}/{i}"), v))),
+                        serde_json::Value::Number(_) | serde_json::Value::String(_) => {
+                            let text = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                            if let Some(why) = clock(&text) {
+                                found.push(Volatile { place: "body", name: at, recorded: text, why });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                found[from..].sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            if !found.is_empty() {
+                out.insert(r.seq, found);
+            }
+        }
+        if let Some(b) = &e.res_body {
+            answers.push(b);
+        }
+    }
+    out
+}
+
 struct Act {
     seq: u64,
     id: u64,
@@ -146,7 +270,7 @@ mod tests {
         /// Returns the record seq. The action id is seq + 1000, so tests cannot confuse the two.
         fn click(&mut self, at: f64) -> u64 {
             let id = self.0.len() as u64 + 1001;
-            self.push(at, Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true }))
+            self.push(at, Event::Action(Action { id, action: ActionKind::Click, locators: vec![], value: None, secret: false, field_name: String::new(), url: "http://a.test/".into(), top_frame: true, ..Default::default() }))
         }
         /// `by`: seq of the action that was dispatching when the browser reported this request, if any.
         fn req(&mut self, at: f64, took: f64, path: &str, by: Option<u64>) -> u64 {
@@ -328,6 +452,98 @@ mod tests {
             e.attribution = manual.clone();
         }
         assert_eq!(b.run()[&r], manual);
+    }
+
+    #[test]
+    fn every_response_without_a_body_is_a_replay_blocker() {
+        let mut b = b();
+        let ok = b.req(10.0, 5.0, "/api/ok", None);
+        let cases = [
+            (BodyState::Unavailable { reason: "timeout".into() }, Completion::Finished, true),
+            (BodyState::Unavailable { reason: "timeout".into() }, Completion::OpenAtSessionEnd, true),
+            (BodyState::SkippedStreaming, Completion::OpenAtSessionEnd, true),
+            (BodyState::SkippedDownload, Completion::Finished, true),
+            (BodyState::SkippedBinary, Completion::Finished, true),
+            (BodyState::TooLarge, Completion::Finished, true),
+            (BodyState::Captured, Completion::UnreadByPage, false),
+            (BodyState::NotRecorded, Completion::Redirect, false),
+            (BodyState::Unavailable { reason: "exchange closed before the copy finished".into() }, Completion::CancelledBeforeResponse, false),
+        ];
+        let mut expected = vec![];
+        for (i, (body, completion, blocks)) in cases.into_iter().enumerate() {
+            let seq = b.req(100.0 + i as f64, 5.0, &format!("/api/case{i}"), None);
+            if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+                (e.body, e.completion) = (body, completion);
+            }
+            if blocks { expected.push(seq); }
+        }
+        // No response at all: nothing to reproduce.
+        let none = b.req(300.0, 5.0, "/api/none", None);
+        if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+            (e.status, e.body, e.completion) = (None, BodyState::NoResponse, Completion::Failed { error: "net::ERR_FAILED".into() });
+        }
+        let got: Vec<u64> = replay_blockers(&b.0).iter().map(|x| x.seq).collect();
+        assert_eq!(got, expected);
+        assert!(!got.contains(&ok) && !got.contains(&none));
+        assert!(replay_blockers(&b.0)[0].reason.contains("timeout"));
+    }
+
+    #[test]
+    fn every_step_without_a_verified_locator_blocks_generation() {
+        let mut b = b();
+        let good = Locator { kind: LocatorKind::Preferred, selector: "s".into(), code: "getByRole('button')".into(), matches: 1, hits_target: true };
+        let verified = Resolution::Verified { when: ResolvedWhen::AfterAction, resolve_ms: 1.0, queued_ms: 1.0 };
+        let cases = [
+            (verified.clone(), vec![good.clone()], false),
+            (Resolution::Unresolved { reason: "too many actions were waiting for a locator".into() }, vec![], true),
+            (Resolution::Pending, vec![], true),
+            (Resolution::Pending, vec![good.clone()], true), // a locator that was never confirmed is not usable
+            (verified.clone(), vec![Locator { matches: 2, ..good.clone() }], true),
+            (verified, vec![], true), // e.g. its locator quoted a secret and was redacted
+        ];
+        let mut expected = vec![];
+        for (i, (resolution, locators, blocks)) in cases.into_iter().enumerate() {
+            let seq = b.click(1000.0 + i as f64);
+            if let Event::Action(a) = &mut b.0.last_mut().unwrap().event {
+                (a.resolution, a.locators) = (resolution, locators);
+            }
+            if blocks { expected.push(seq); }
+        }
+        expected.push(b.push(2000.0, Event::Warning { code: WarningCode::UnsupportedFeature, detail: "file upload".into() }));
+        b.push(2001.0, Event::Warning { code: WarningCode::LocatorSlow, detail: "slow".into() });
+        let got = step_blockers(&b.0);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), expected);
+        assert!(got[0].1.contains("too many actions"), "{}", got[0].1);
+    }
+
+    #[test]
+    fn only_a_value_that_is_the_clock_of_its_own_request_is_volatile() {
+        let mut b = b();
+        let now = |at: f64| format!("{:.0}", T0 + at);
+        // The cache-buster of the reference app: read 1 ms before the request.
+        let busted = b.req(1000.0, 5.0, &format!("/api/items?cause=load&_={}", now(999.0)), None);
+        // Meaningful numbers, a 13-digit id that is not the time, a time from yesterday, a name used twice.
+        let plain = b.req(1100.0, 5.0, &format!("/api/items?page=2&id=1794000009999&since={:.0}&limit=10&t={}&t={}", T0 - 86_400_000.0, now(1100.0), now(1100.0)), None);
+        // In seconds, and inside a JSON body (number and string), next to fields that must stay exact.
+        let secs = b.req(1200.0, 5.0, &format!("/api/x?ts={:.0}", (T0 + 1200.0) / 1000.0), None);
+        let body = b.req(1300.0, 5.0, "/api/add", None);
+        if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+            e.req_body = Some(format!(r#"{{"name":"a","n":7,"meta":{{"ts":{},"sent":"{}"}},"list":[{}]}}"#, now(1299.0), now(1298.0), now(1297.0)));
+        }
+        // The server handed out a number that happens to be the time; the page sends it back: data, not volatile.
+        let issued = b.req(1400.0, 5.0, "/api/create", None);
+        if let Event::Exchange(e) = &mut b.0.last_mut().unwrap().event {
+            e.res_body = Some(format!(r#"{{"id":{}}}"#, now(1401.0)));
+        }
+        let echoed = b.req(1500.0, 5.0, &format!("/api/items?id={}", now(1401.0)), None);
+        let v = volatile(&b.0);
+        let names = |seq: u64| v.get(&seq).map(|l| l.iter().map(|x| (x.place, x.name.as_str())).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(names(busted), [("query", "_")]);
+        assert!(v[&busted][0].recorded == now(999.0) && v[&busted][0].why.contains("1 ms before"), "{:?}", v[&busted]);
+        assert_eq!(names(plain), [], "nothing here is evidence of a clock read for this request");
+        assert_eq!(names(secs), [("query", "ts")]);
+        assert_eq!(names(body), [("body", "/list/0"), ("body", "/meta/sent"), ("body", "/meta/ts")]);
+        assert_eq!((names(issued), names(echoed)), (vec![], vec![]));
     }
 
     #[test]
