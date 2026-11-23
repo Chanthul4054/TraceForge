@@ -11,6 +11,10 @@
 //! reported). Every verified locator is then resolved by the real Playwright library, in another browser, on the
 //! page as it was before the press: where a replay resolves the target (DAY8.md 4.2). What a check made after
 //! pointer-down would have recorded must not find the target alone there.
+//!
+//! V8 covers presses that do not end in one click on the pressed element: double clicks, presses released on another
+//! element, touch presses cancelled, and native drags. The gap test after it records the one accepted limitation: a
+//! press released on another element, whose click is not the press's.
 mod common;
 use common::{assert_handlers_within_budget, settled, Session};
 use serde_json::{json, Value};
@@ -72,6 +76,9 @@ enum Want {
     UnresolvedOneOf(&'static [&'static str]),
     /// Verified before or after the action (which one depends on whether the resolver's re-check ran before the press).
     BeforeOrAfter,
+    /// Verified at the press, or unresolved with this reason (which one depends on whether a check was cached when the
+    /// press began).
+    AtPressOrUnresolved(&'static str),
 }
 
 /// One page. The pressed element is `#t`; a field, if any, is `#f`.
@@ -115,6 +122,7 @@ fn meets(a: &Action, w: Want) -> bool {
         Want::Unresolved(r) => when(a) == "unresolved" && reason(a) == r && a.locators.is_empty(),
         Want::UnresolvedOneOf(rs) => when(a) == "unresolved" && rs.contains(&reason(a)) && a.locators.is_empty(),
         Want::BeforeOrAfter => matches!(when(a), "before_action" | "after_action"),
+        Want::AtPressOrUnresolved(r) => when(a) == "at_press_start" || meets(a, Want::Unresolved(r)),
     }
 }
 
@@ -430,5 +438,276 @@ async fn actions_no_press_produced_keep_the_rule_before() {
     assert!(both[1].action == ActionKind::Fill && when(&both[1]) == "before_action" && code(&both[1]) == Some("getByRole('textbox', { name: 'Search' })"), "{:?}", both[1].resolution);
     assert!(both[2].action == ActionKind::Press && when(&both[2]) == "after_action" && both[2].ahead.contains("target changed since (value)"), "{:?} {}", both[2].resolution, both[2].ahead);
     assert!(when(&scripted) == "before_action" && code(&scripted) == Some(PAY), "{:?}", scripted.resolution);
+    assert_handlers_within_budget(&settled(&log), &stats);
+}
+
+// ───────────────────────────── V8 ─────────────────────────────
+
+/// How V8 presses `#t`.
+#[derive(Clone, Copy, Debug)]
+enum Gesture {
+    /// Two presses with Chrome's click counts 1 and 2: each held `hold` ms, the second `gap` ms after the first.
+    DoubleClick { hold: u64, gap: u64 },
+    /// Pressed on `#t`, moved onto `#o` after `hold` ms, released there: Chrome clicks their common ancestor.
+    Drag { hold: u64 },
+    /// A touch on `#t`, cancelled: `pointercancel`, and no click.
+    TouchCancel,
+    /// `#t` is draggable and is dragged away: Chrome cancels the press when the drag starts (`pointercancel`), and no
+    /// pointer-up or click follows. (Playwright intercepts drags, and a drag it drives sends no `pointercancel`.)
+    NativeDrag,
+}
+/// What the user does after the gesture, by keyboard only (no press).
+#[derive(Clone, Copy)]
+enum Then {
+    Nothing,
+    /// Focus `#t` and press Enter: a keyboard click.
+    EnterOnTarget,
+    /// Tab out of `#f`.
+    TabOut,
+    /// Focus `#f` again and type; the page adds a second "Note" field; Tab out of `#f`.
+    RetypeThenTabOut,
+}
+/// One action V8 expects, and the page as it is where a replay resolves that action's target.
+struct Step {
+    want: Want,
+    page: &'static str,
+    target: &'static str,
+    /// Locators that must not find the target alone on `page`.
+    wrong: &'static [&'static str],
+}
+struct V8Case {
+    name: &'static str,
+    html: &'static str,
+    script: &'static str,
+    /// Focus `#f` and type into it first.
+    field: bool,
+    ways: &'static [Gesture],
+    then: Then,
+    steps: &'static [Step],
+}
+/// The page's own record of each gesture (main world): Chrome must have dispatched it as designed.
+const EVENT_LOG: &str = "(() => { window.__ev = []; if (!window.__evOn) { window.__evOn = 1; for (const t of ['pointerdown', 'pointerup', 'pointercancel', 'click', 'dragstart']) addEventListener(t, e => __ev.push(t + ':' + (e.target.id || e.target.className || e.target.tagName.toLowerCase())), true); } return 1; })()";
+const NOTE: &str = "getByRole('textbox', { name: 'Note' })";
+const PAY_BUTTON: &str = r#"<button id="t">Pay</button>"#;
+const GROUP: &str = r#"<div class="g" role="group" aria-label="Payment"><button id="t">Pay</button> <button id="o">Cancel</button></div>"#;
+const GROUP_TWIN: &str = r#"<style>.pressed .twin{display:none}</style><div id="bar"><div class="g" role="group" aria-label="Payment"><button id="t">Pay</button> <button id="o">Cancel</button></div><div class="twin" role="group" aria-label="Payment">Payment</div></div>"#;
+const NOTE_PAY: &str = r#"<label>Note <input id="f"></label> <button id="t">Pay</button>"#;
+const NOTE_PAY_TWIN: &str = r#"<label>Note <input id="f"></label> <button id="t">Pay</button><label>Note <input id="twin"></label>"#;
+const NOTE_DRAG: &str = r#"<label>Note <input id="f"></label> <div id="t" draggable="true" style="display:inline-block;width:80px;height:30px;background:#ccc">Move</div>"#;
+const NOTE_DRAG_TWIN: &str = r#"<label>Note <input id="f"></label> <div id="t" draggable="true" style="display:inline-block;width:80px;height:30px;background:#ccc">Move</div><label>Note <input id="twin"></label>"#;
+const GROUP_PAYMENT: &str = "getByRole('group', { name: 'Payment' })";
+const ADD_TWIN_NOTE: &str =r#"document.body.insertAdjacentHTML('beforeend', '<label>Note <input id="twin"></label>')"#;
+const DOUBLE: &[Gesture] = &[Gesture::DoubleClick { hold: 0, gap: 0 }, Gesture::DoubleClick { hold: 50, gap: 0 }, Gesture::DoubleClick { hold: 0, gap: 150 }];
+const DRAGS: &[Gesture] = &[Gesture::Drag { hold: 0 }, Gesture::Drag { hold: 50 }];
+
+const V8_CASES: &[V8Case] = &[
+    V8Case { name: "V8 double click, a button that changes nothing", html: PAY_BUTTON, script: "", field: false, ways: DOUBLE, then: Then::Nothing,
+             steps: &[Step { want: Want::Before, page: PAY_BUTTON, target: "#t", wrong: &[] },
+                      Step { want: Want::Before, page: PAY_BUTTON, target: "#t", wrong: &[] }] },
+    // Each click ends its own press: the second press begins on the page the first click made.
+    V8Case { name: "V8 double click, the first click renames the button", html: PAY_BUTTON,
+             script: "document.querySelector('#t').addEventListener('click', e => { if (e.currentTarget.textContent === 'Pay') e.currentTarget.textContent = 'Paid'; })",
+             field: false, ways: DOUBLE, then: Then::Nothing,
+             steps: &[Step { want: Want::Before, page: PAY_BUTTON, target: "#t", wrong: &[] },
+                      Step { want: Want::BeforeOrAfter, page: r#"<button id="t">Paid</button>"#, target: "#t", wrong: &[PAY] }] },
+    // V2 twice: each press renames the button at its mousedown, so the second press begins on "Saving…".
+    V8Case { name: "V8 double click, the button renames itself at mousedown", html: r#"<button id="t">Save</button>"#, script: SAVE_RENAMES, field: false, ways: DOUBLE, then: Then::Nothing,
+             steps: &[Step { want: Want::Unresolved(O3), page: r#"<button id="t">Save</button>"#, target: "#t", wrong: &[SAVING] },
+                      Step { want: Want::AtPressOrUnresolved(O3), page: r#"<button id="t">Saving…</button>"#, target: "#t", wrong: &["getByRole('button', { name: 'Save' })"] }] },
+    // Pressed on one button, released on its sibling: the click lands on the group that holds both. (When the press
+    // changes the page, see the gap test below.)
+    V8Case { name: "V8 drag released on a sibling, nothing changes", html: GROUP, script: "", field: false, ways: DRAGS, then: Then::Nothing,
+             steps: &[Step { want: Want::BeforeOrAfter, page: GROUP, target: "div.g", wrong: &[] }] },
+    // A touch renames the button and is cancelled; a keyboard click follows. No press produced it.
+    V8Case { name: "V8 a touch press cancelled, then a keyboard click", html: PAY_BUTTON,
+             script: "document.querySelector('#t').addEventListener('pointerdown', e => { if (e.pointerType === 'touch') e.currentTarget.textContent = 'Send'; })",
+             field: false, ways: &[Gesture::TouchCancel], then: Then::EnterOnTarget,
+             steps: &[Step { want: Want::BeforeOrAfter, page: r#"<button id="t">Send</button>"#, target: "#t", wrong: &[PAY] }] },
+    // A typed field keeps the focus through a touch that is cancelled; the touch adds a second "Note" field. Tab ends
+    // the fill. No press produced it, so the check held when the touch began must not serve.
+    V8Case { name: "V8 a typed field, a touch press cancelled, then Tab", html: NOTE_PAY,
+             script: r#"document.querySelector('#t').addEventListener('pointerdown', e => { if (e.pointerType === 'touch') document.body.insertAdjacentHTML('beforeend', '<label>Note <input id="twin"></label>'); })"#,
+             field: true, ways: &[Gesture::TouchCancel], then: Then::TabOut,
+             steps: &[Step { want: Want::BeforeOrAfter, page: NOTE_PAY_TWIN, target: "#f", wrong: &[NOTE] }] },
+    // A native drag: its mousedown blurs the typed field (a fill the press produced), and the drag then cancels the
+    // press. The field is typed into again by the keyboard, a second "Note" field appears, and Tab ends the second
+    // fill. No press produced that one, so the check held when the drag's press began must not serve.
+    V8Case { name: "V8 a typed field, a native drag, then the field retyped and left", html: NOTE_DRAG, script: "", field: true, ways: &[Gesture::NativeDrag], then: Then::RetypeThenTabOut,
+             steps: &[Step { want: Want::BeforeOrAfter, page: NOTE_DRAG, target: "#f", wrong: &[] },
+                      Step { want: Want::BeforeOrAfter, page: NOTE_DRAG_TWIN, target: "#f", wrong: &[NOTE] }] },
+];
+
+async fn left(s: &Session, kind: &str, x: f64, y: f64, count: u32) {
+    s.page.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": count})).await.unwrap();
+}
+async fn key(s: &Session, name: &str, vk: u32, text: &str) {
+    let down = if text.is_empty() { "rawKeyDown" } else { "keyDown" };
+    s.page.call("Input.dispatchKeyEvent", json!({"type": down, "key": name, "code": name, "windowsVirtualKeyCode": vk, "text": text})).await.unwrap();
+    s.page.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": name, "code": name, "windowsVirtualKeyCode": vk})).await.unwrap();
+}
+async fn gesture(s: &Session, how: Gesture, (x, y): (f64, f64)) {
+    let wait = |ms: u64| tokio::time::sleep(Duration::from_millis(ms));
+    match how {
+        Gesture::DoubleClick { hold, gap } => {
+            for count in [1, 2] {
+                if count == 2 && gap > 0 {
+                    wait(gap).await;
+                }
+                left(s, "mousePressed", x, y, count).await;
+                if hold > 0 {
+                    wait(hold).await;
+                }
+                left(s, "mouseReleased", x, y, count).await;
+            }
+        }
+        Gesture::Drag { hold } => {
+            let (ox, oy) = s.page.centre_of("#o").await;
+            left(s, "mousePressed", x, y, 1).await;
+            if hold > 0 {
+                wait(hold).await;
+            }
+            left(s, "mouseMoved", ox, oy, 0).await;
+            left(s, "mouseReleased", ox, oy, 1).await;
+        }
+        Gesture::TouchCancel => {
+            s.page.call("Input.dispatchTouchEvent", json!({"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})).await.unwrap();
+            s.page.call("Input.dispatchTouchEvent", json!({"type": "touchCancel", "touchPoints": []})).await.unwrap();
+        }
+        Gesture::NativeDrag => {
+            left(s, "mousePressed", x, y, 1).await;
+            for i in 1..=6 {
+                left(s, "mouseMoved", x + 15.0 * i as f64, y + 10.0 * i as f64, 0).await;
+            }
+            left(s, "mouseReleased", x + 90.0, y + 60.0, 1).await;
+        }
+    }
+}
+async fn then(s: &Session, t: Then) {
+    match t {
+        Then::Nothing => {}
+        Then::EnterOnTarget => {
+            s.page.eval("document.querySelector('#t').focus(); 1").await;
+            s.page.settle().await;
+            key(s, "Enter", 13, "\r").await;
+        }
+        Then::TabOut => {
+            s.page.settle().await;
+            key(s, "Tab", 9, "").await;
+        }
+        Then::RetypeThenTabOut => {
+            s.page.eval("document.querySelector('#f').focus(); 1").await;
+            s.page.call("Input.insertText", json!({"text": " later"})).await.unwrap();
+            s.page.eval(&format!("(() => {{ {ADD_TWIN_NOTE}; return 1; }})()")).await;
+            s.page.settle().await;
+            key(s, "Tab", 9, "").await;
+        }
+    }
+}
+/// The page as it is where a replay resolves an action, for the independent check: `window.__target` is its target.
+fn page_at(page: &str, target: &str) -> String {
+    format!("(() => {{ document.body.innerHTML = {}; window.__target = document.querySelector({}); return 1; }})()",
+        serde_json::to_string(page).unwrap(), serde_json::to_string(target).unwrap())
+}
+/// Whether Chrome dispatched the gesture as designed, from the page's own record of it.
+fn as_designed(how: Gesture, ev: &str) -> bool {
+    let ev: Vec<&str> = ev.split(' ').filter(|e| !e.is_empty()).collect();
+    let count = |x: &str| ev.iter().filter(|e| **e == x).count();
+    let clicks = ev.iter().filter(|e| e.starts_with("click:")).count();
+    match how {
+        Gesture::DoubleClick { .. } => clicks == 2 && count("click:t") == 2,
+        Gesture::Drag { .. } => clicks == 1 && count("click:g") == 1,
+        Gesture::TouchCancel => clicks == 0 && count("pointercancel:t") == 1,
+        Gesture::NativeDrag => clicks == 0 && count("dragstart:t") == 1 && count("pointercancel:t") == 1 && !ev.iter().any(|e| e.starts_with("pointerup:")),
+    }
+}
+
+/// V8: presses that do not end in one click on the pressed element, each pressed every way listed, in one recording.
+/// Every action must be true of the page a replay resolves it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn presses_that_do_not_end_in_one_click() {
+    let server = Server::start(4645);
+    let s = Session::start("boundary-v8", &server).await;
+    let (mut n, mut problems, mut replay) = (0usize, Vec::<String>::new(), Vec::<Value>::new());
+    for c in V8_CASES {
+        for &how in c.ways {
+            mouse(&s, "mouseMoved", 1.0, 1.0).await;
+            s.page.eval(&format!("(() => {{ document.body.innerHTML = {}; {}; return 1; }})()", serde_json::to_string(c.html).unwrap(), c.script)).await;
+            s.page.eval(EVENT_LOG).await;
+            if c.field {
+                s.page.click_like_a_user("#f").await;
+                s.page.call("Input.insertText", json!({"text": "lunch"})).await.unwrap();
+                s.page.settle().await;
+            }
+            let at = s.page.centre_of("#t").await;
+            mouse(&s, "mouseMoved", 1.0, 1.0).await;
+            s.page.hover_at(at.0, at.1).await; // the pointer rests on `#t`: it is checked ahead
+            s.page.eval("window.__ev = []; 1").await; // the gesture's own events only, not the field's click
+            gesture(&s, how, at).await;
+            let ev = s.page.eval("window.__ev.join(' ')").await;
+            let ev = ev.as_str().unwrap_or("");
+            if !as_designed(how, ev) {
+                problems.push(format!("{} [{how:?}]: Chrome did not dispatch the gesture as designed: {ev}", c.name));
+            }
+            then(&s, c.then).await;
+            let first = n;
+            n += c.steps.len();
+            s.actions(n).await;
+            s.page.settle().await;
+            let all = s.actions(n).await;
+            if all.len() != n {
+                problems.push(format!("{} [{how:?}]: {} actions, expected {}", c.name, all.len() - first, c.steps.len()));
+                n = all.len();
+                continue;
+            }
+            for (i, (a, st)) in all[first..n].iter().zip(c.steps).enumerate() {
+                let label = format!("{} [{how:?}] action {}", c.name, i + 1);
+                println!("{label:<100} {:<14} {:<48} | {}{}", when(a), code(a).unwrap_or("-"), if reason(a).is_empty() { "" } else { "reason: " }, if reason(a).is_empty() { &a.ahead } else { reason(a) });
+                if !meets(a, st.want) {
+                    problems.push(format!("{label}: want {:?}, got {:?} {:?} | ahead: {}", st.want, a.resolution, code(a), a.ahead));
+                }
+                let verified: Vec<&Locator> = a.locators.iter().filter(|l| l.verified()).collect();
+                if !verified.is_empty() || !st.wrong.is_empty() {
+                    replay.push(json!({"name": label, "install": page_at(st.page, st.target), "locators": verified, "wrong": st.wrong}));
+                }
+            }
+        }
+    }
+    let (log, stats) = s.end().await;
+    println!("boundary-v8: slowest capturing handler {:.2} ms; slowest intent handler, the press's work included, {:.2} ms; at the press {}", stats.capture_ms_max, stats.intent_ms_max, stats.locators_at_press);
+    let (text, ok) = at_the_replay_point("boundary-v8", &replay);
+    print!("{text}");
+    assert_eq!(settled(&log).len(), n, "every gesture produced exactly the actions expected");
+    assert!(problems.is_empty() && ok, "{} problem(s):\n{}\n{}", problems.len(), problems.join("\n"), if ok { "" } else { "and the page a replay resolves on disagrees (above)" });
+    assert_handlers_within_budget(&settled(&log), &stats);
+}
+
+/// GAP, accepted by the project owner on 2026-11-23 (the proposal's open question 1, kept narrow; DESIGN.md A30): a
+/// press released on another element ends in a click that Chrome sends to the element holding both. That click is
+/// not the press's (A30: the pressed element, in the same task), so it keeps the rule before and is checked from the
+/// queue after the action, on the page the press changed. Here the press hides a look-alike of that group, and the
+/// locator verified matches two groups on the page before the press, where a replay resolves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn gap_a_press_released_elsewhere_is_verified_on_the_page_the_press_changed() {
+    let server = Server::start(4646);
+    let s = Session::start("boundary-drag-gap", &server).await;
+    let mut replay = Vec::<Value>::new();
+    for (i, &how) in DRAGS.iter().enumerate() {
+        mouse(&s, "mouseMoved", 1.0, 1.0).await;
+        s.page.eval(&format!("(() => {{ document.body.innerHTML = {}; {PRESS_SHOWS_BAR}; return 1; }})()", serde_json::to_string(GROUP_TWIN).unwrap())).await;
+        let at = s.page.centre_of("#t").await;
+        mouse(&s, "mouseMoved", 1.0, 1.0).await;
+        s.page.hover_at(at.0, at.1).await;
+        gesture(&s, how, at).await;
+        let a = s.actions(i + 1).await.pop().unwrap();
+        let label = format!("GAP drag released on a sibling, the press hides a look-alike [{how:?}]");
+        println!("{label:<100} {:<14} {:<48} | {}", when(&a), code(&a).unwrap_or("-"), a.ahead);
+        assert!(when(&a) == "after_action" && code(&a) == Some(GROUP_PAYMENT), "if this fails the gap is closed: update DESIGN.md (A30). {:?} {:?}", a.resolution, code(&a));
+        replay.push(json!({"name": label, "install": page_at(GROUP_TWIN, "div.g"), "locators": [], "wrong": [GROUP_PAYMENT]}));
+    }
+    let (log, stats) = s.end().await;
+    let (text, ok) = at_the_replay_point("boundary-drag-gap", &replay);
+    print!("{text}");
+    // `ok` here means the recorded locator does NOT find the group alone on the page before the press: the gap.
+    assert!(ok, "the recorded locator finds the group alone before the press: the gap is not what this test says");
     assert_handlers_within_budget(&settled(&log), &stats);
 }
