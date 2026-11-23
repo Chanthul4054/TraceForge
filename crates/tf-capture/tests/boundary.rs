@@ -12,9 +12,9 @@
 //! page as it was before the press: where a replay resolves the target (DAY8.md 4.2). What a check made after
 //! pointer-down would have recorded must not find the target alone there.
 //!
-//! V8 covers presses that do not end in one click on the pressed element: double clicks, presses released on another
-//! element, touch presses cancelled, and native drags. The gap test after it records the one accepted limitation: a
-//! press released on another element, whose click is not the press's.
+//! V8, the last test, covers presses that do not end in one click on the pressed element: double clicks, presses
+//! released on another element (whose click, on the common ancestor, is the press's too), touch presses cancelled,
+//! and native drags.
 mod common;
 use common::{assert_handlers_within_budget, settled, Session};
 use serde_json::{json, Value};
@@ -514,10 +514,19 @@ const V8_CASES: &[V8Case] = &[
     V8Case { name: "V8 double click, the button renames itself at mousedown", html: r#"<button id="t">Save</button>"#, script: SAVE_RENAMES, field: false, ways: DOUBLE, then: Then::Nothing,
              steps: &[Step { want: Want::Unresolved(O3), page: r#"<button id="t">Save</button>"#, target: "#t", wrong: &[SAVING] },
                       Step { want: Want::AtPressOrUnresolved(O3), page: r#"<button id="t">Saving…</button>"#, target: "#t", wrong: &["getByRole('button', { name: 'Save' })"] }] },
-    // Pressed on one button, released on its sibling: the click lands on the group that holds both. (When the press
-    // changes the page, see the gap test below.)
+    // Pressed on one button, released on its sibling: the click lands on the group that holds both, and is the
+    // press's. Nothing changes from pointer-down to the queue check, so the queue verifies the group itself.
     V8Case { name: "V8 drag released on a sibling, nothing changes", html: GROUP, script: "", field: false, ways: DRAGS, then: Then::Nothing,
              steps: &[Step { want: Want::BeforeOrAfter, page: GROUP, target: "div.g", wrong: &[] }] },
+    // The press hides a look-alike of that group: the page changed since pointer-down and nothing from before it was
+    // checked for the group. A check made after pointer-down would verify a locator naming two groups before the press.
+    V8Case { name: "V8 drag released on a sibling, the press hides a look-alike", html: GROUP_TWIN, script: PRESS_SHOWS_BAR, field: false, ways: DRAGS, then: Then::Nothing,
+             steps: &[Step { want: Want::Unresolved(O3), page: GROUP_TWIN, target: "div.g", wrong: &[GROUP_PAYMENT] }] },
+    // A ripple only: the pressed button's press-start check still holds, but it was made for the button, so it never
+    // verifies the group the click lands on.
+    V8Case { name: "V8 drag released on a sibling, a ripple only", html: r#"<div class="g" role="group" aria-label="Payment"><button class="mui" id="t">Pay</button> <button class="mui" id="o">Cancel</button></div>"#,
+             script: RIPPLE, field: false, ways: DRAGS, then: Then::Nothing,
+             steps: &[Step { want: Want::Unresolved(O3), page: GROUP, target: "div.g", wrong: &[] }] },
     // A touch renames the button and is cancelled; a keyboard click follows. No press produced it.
     V8Case { name: "V8 a touch press cancelled, then a keyboard click", html: PAY_BUTTON,
              script: "document.querySelector('#t').addEventListener('pointerdown', e => { if (e.pointerType === 'touch') e.currentTarget.textContent = 'Send'; })",
@@ -678,36 +687,5 @@ async fn presses_that_do_not_end_in_one_click() {
     print!("{text}");
     assert_eq!(settled(&log).len(), n, "every gesture produced exactly the actions expected");
     assert!(problems.is_empty() && ok, "{} problem(s):\n{}\n{}", problems.len(), problems.join("\n"), if ok { "" } else { "and the page a replay resolves on disagrees (above)" });
-    assert_handlers_within_budget(&settled(&log), &stats);
-}
-
-/// GAP, accepted by the project owner on 2026-11-23 (the proposal's open question 1, kept narrow; DESIGN.md A30): a
-/// press released on another element ends in a click that Chrome sends to the element holding both. That click is
-/// not the press's (A30: the pressed element, in the same task), so it keeps the rule before and is checked from the
-/// queue after the action, on the page the press changed. Here the press hides a look-alike of that group, and the
-/// locator verified matches two groups on the page before the press, where a replay resolves it.
-#[tokio::test(flavor = "multi_thread")]
-async fn gap_a_press_released_elsewhere_is_verified_on_the_page_the_press_changed() {
-    let server = Server::start(4646);
-    let s = Session::start("boundary-drag-gap", &server).await;
-    let mut replay = Vec::<Value>::new();
-    for (i, &how) in DRAGS.iter().enumerate() {
-        mouse(&s, "mouseMoved", 1.0, 1.0).await;
-        s.page.eval(&format!("(() => {{ document.body.innerHTML = {}; {PRESS_SHOWS_BAR}; return 1; }})()", serde_json::to_string(GROUP_TWIN).unwrap())).await;
-        let at = s.page.centre_of("#t").await;
-        mouse(&s, "mouseMoved", 1.0, 1.0).await;
-        s.page.hover_at(at.0, at.1).await;
-        gesture(&s, how, at).await;
-        let a = s.actions(i + 1).await.pop().unwrap();
-        let label = format!("GAP drag released on a sibling, the press hides a look-alike [{how:?}]");
-        println!("{label:<100} {:<14} {:<48} | {}", when(&a), code(&a).unwrap_or("-"), a.ahead);
-        assert!(when(&a) == "after_action" && code(&a) == Some(GROUP_PAYMENT), "if this fails the gap is closed: update DESIGN.md (A30). {:?} {:?}", a.resolution, code(&a));
-        replay.push(json!({"name": label, "install": page_at(GROUP_TWIN, "div.g"), "locators": [], "wrong": [GROUP_PAYMENT]}));
-    }
-    let (log, stats) = s.end().await;
-    let (text, ok) = at_the_replay_point("boundary-drag-gap", &replay);
-    print!("{text}");
-    // `ok` here means the recorded locator does NOT find the group alone on the page before the press: the gap.
-    assert!(ok, "the recorded locator finds the group alone before the press: the gap is not what this test says");
     assert_handlers_within_budget(&settled(&log), &stats);
 }

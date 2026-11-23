@@ -240,16 +240,18 @@
     const now = stateOf(el), before = { ...now };
     if ((o.type === 'check' || o.type === 'uncheck') && el.type === 'checkbox') before.checked = !now.checked;
     const own = el.type === 'radio' ? 'checked' : (o.type === 'fill' || o.type === 'select') ? 'value' : null;
-    // The press that produced this action, if a trusted press did: the click that ends it on the pressed element,
-    // or the change of the text field it blurred (A30). Any other action has none and keeps the rule before.
-    const p = !(e && e.isTrusted) ? null : o.type === 'fill' && e.type === 'change' && document.activeElement !== el ? (press && press.f === el ? press : null) : e.type === 'click' && e.detail > 0 ? (released && released.el === el ? released : null) : null;
+    // The press that produced this action, if a trusted press did: the click that ends it on the pressed element, or
+    // on the common ancestor it lands on when the press was released on another element, or the change of the text
+    // field it blurred (A30). Any other action has none and keeps the rule before.
+    const p = !(e && e.isTrusted) ? null : o.type === 'fill' && e.type === 'change' && document.activeElement !== el ? (press && press.f === el ? press : null) : e.type === 'click' && e.detail > 0 ? (released && (released.el === el || releasedOn(released, e)) ? released : null) : null;
     if (p && ready && ready.pressed >= p.n) ready = null; // O3: checked after the press began, on a page a replay never sees
     // A30: the press began on a page the check still described, and the target's evidence is what it was when the
-    // press began. Used once.
+    // press began. Used once, and only for the element it was noted for: never for the ancestor a press released
+    // elsewhere clicks.
     let atPress = null;
     if (!ready && p) {
       const n = o.type === 'fill' ? p.field : p.target;
-      if (n && n.entry && n.ev === JSON.stringify(o.target)) { ready = atPress = n.entry; n.entry = null; }
+      if (n && n.el === el && n.entry && n.ev === JSON.stringify(o.target)) { ready = atPress = n.entry; n.entry = null; }
     }
     const drift = ready && differs(ready.state, before, own);
     if (drift) ready = null; // checked ahead on a target that has since changed in a way no mutation record shows
@@ -308,14 +310,25 @@
       const at = origin(e), el = at && at.closest && (at.closest(ACTIONABLE) || at), f = document.activeElement;
       const t = el && el.tagName ? el : null, field = f && f !== el && f.tagName && isText(f) ? f : null;
       for (const x of [t, field]) if (x) watch(x);
-      press = { el: t, f: field, n: ++pressed, seen, target: t && note(t), field: field && note(field) };
+      press = { el: t, f: field, n: ++pressed, seen, down: at, target: t && note(t), field: field && note(field) };
       intent_ms = Math.max(intent_ms, performance.now() - t0); // reported as an intent handler's time
     }
     intent('pointer', e, true);
   }, true);
   // The click that ends the press follows its pointer-up in the same task; a later click is not the press's.
-  window.addEventListener('pointerup', () => { const p = released = press; press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
+  window.addEventListener('pointerup', e => { const p = released = press; if (p) p.up = origin(e); press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
   window.addEventListener('pointercancel', () => { press = released = null; }, true);
+  // Released on another element, the press's click lands on the nearest common ancestor of where the pointer went
+  // down and where it came up (UI Events). It is recognised by those two elements and the click's own target, never
+  // by time.
+  const parentOf = n => n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentNode;
+  const releasedOn = (p, e) => {
+    if (!p.down || !p.up || p.down === p.up) return false;
+    const up = new Set();
+    for (let n = p.up; n; n = parentOf(n)) up.add(n);
+    for (let n = p.down; n; n = parentOf(n)) if (up.has(n)) return n === origin(e);
+    return false;
+  };
 
   window.addEventListener('click', e => {
     const at = origin(e);
