@@ -450,6 +450,9 @@ enum Gesture {
     DoubleClick { hold: u64, gap: u64 },
     /// Pressed on `#t`, moved onto `#o` after `hold` ms, released there: Chrome clicks their common ancestor.
     Drag { hold: u64 },
+    /// `Drag` with no hold, and while the button is held the page dispatches an untrusted pointer event of this type
+    /// on `#t`. Chrome's own press is untouched by it.
+    DragPastSynthetic(&'static str),
     /// A touch on `#t`, cancelled: `pointercancel`, and no click.
     TouchCancel,
     /// `#t` is draggable and is dragged away: Chrome cancels the press when the drag starts (`pointercancel`), and no
@@ -522,6 +525,11 @@ const V8_CASES: &[V8Case] = &[
     // checked for the group. A check made after pointer-down would verify a locator naming two groups before the press.
     V8Case { name: "V8 drag released on a sibling, the press hides a look-alike", html: GROUP_TWIN, script: PRESS_SHOWS_BAR, field: false, ways: DRAGS, then: Then::Nothing,
              steps: &[Step { want: Want::Unresolved(O3), page: GROUP_TWIN, target: "div.g", wrong: &[GROUP_PAYMENT] }] },
+    // The same press, with an event the page dispatches while the button is held: an untrusted pointer event neither
+    // ends the press nor begins one, so the click on the group is still the press's.
+    V8Case { name: "V8 drag released on a sibling, the press hides a look-alike, a synthetic event during the press", html: GROUP_TWIN, script: PRESS_SHOWS_BAR, field: false,
+             ways: &[Gesture::DragPastSynthetic("pointerup"), Gesture::DragPastSynthetic("pointercancel"), Gesture::DragPastSynthetic("pointerdown")], then: Then::Nothing,
+             steps: &[Step { want: Want::Unresolved(O3), page: GROUP_TWIN, target: "div.g", wrong: &[GROUP_PAYMENT] }] },
     // A ripple only: the pressed button's press-start check still holds, but it was made for the button, so it never
     // verifies the group the click lands on.
     V8Case { name: "V8 drag released on a sibling, a ripple only", html: r#"<div class="g" role="group" aria-label="Payment"><button class="mui" id="t">Pay</button> <button class="mui" id="o">Cancel</button></div>"#,
@@ -578,6 +586,13 @@ async fn gesture(s: &Session, how: Gesture, (x, y): (f64, f64)) {
             left(s, "mouseMoved", ox, oy, 0).await;
             left(s, "mouseReleased", ox, oy, 1).await;
         }
+        Gesture::DragPastSynthetic(kind) => {
+            let (ox, oy) = s.page.centre_of("#o").await;
+            left(s, "mousePressed", x, y, 1).await;
+            s.page.eval(&format!("document.querySelector('#t').dispatchEvent(new PointerEvent('{kind}', {{ bubbles: true, button: 0, isPrimary: true, pointerId: 1, pointerType: 'mouse' }})); 1")).await;
+            left(s, "mouseMoved", ox, oy, 0).await;
+            left(s, "mouseReleased", ox, oy, 1).await;
+        }
         Gesture::TouchCancel => {
             s.page.call("Input.dispatchTouchEvent", json!({"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})).await.unwrap();
             s.page.call("Input.dispatchTouchEvent", json!({"type": "touchCancel", "touchPoints": []})).await.unwrap();
@@ -625,6 +640,8 @@ fn as_designed(how: Gesture, ev: &str) -> bool {
     match how {
         Gesture::DoubleClick { .. } => clicks == 2 && count("click:t") == 2,
         Gesture::Drag { .. } => clicks == 1 && count("click:g") == 1,
+        // the synthetic event on `#t`, besides Chrome's own pointer-down there and pointer-up on `#o`
+        Gesture::DragPastSynthetic(kind) => clicks == 1 && count("click:g") == 1 && count(&format!("{kind}:t")) == if kind == "pointerdown" { 2 } else { 1 } && count("pointerup:o") == 1,
         Gesture::TouchCancel => clicks == 0 && count("pointercancel:t") == 1,
         Gesture::NativeDrag => clicks == 0 && count("dragstart:t") == 1 && count("pointercancel:t") == 1 && !ev.iter().any(|e| e.starts_with("pointerup:")),
     }

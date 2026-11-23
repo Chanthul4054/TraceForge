@@ -303,7 +303,8 @@
   const holds = x => { const c = x && pw && cache.get(x); return c && !differs(c.state, stateOf(x), isText(x) ? 'value' : null) ? c : null; };
   const note = x => { const entry = holds(x); if (entry) entry.held = 1; return entry ? { el: x, entry, ev: JSON.stringify(evidence(x)) } : null; };
   window.addEventListener('pointerdown', e => {
-    enter = null; press = released = null;
+    enter = null;
+    if (e.isTrusted) press = released = null; // only the browser's own pointer events begin, end or cancel a press
     if (e.isTrusted && e.button === 0 && e.isPrimary) {
       const t0 = performance.now();
       flush();
@@ -316,8 +317,8 @@
     intent('pointer', e, true);
   }, true);
   // The click that ends the press follows its pointer-up in the same task; a later click is not the press's.
-  window.addEventListener('pointerup', e => { const p = released = press; if (p) p.up = origin(e); press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
-  window.addEventListener('pointercancel', () => { press = released = null; }, true);
+  window.addEventListener('pointerup', e => { if (!e.isTrusted) return; const p = released = press; if (p) p.up = origin(e); press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
+  window.addEventListener('pointercancel', e => { if (e.isTrusted) press = released = null; }, true);
   // Released on another element, the press's click lands on the nearest common ancestor of where the pointer went
   // down and where it came up (UI Events). It is recognised by those two elements and the click's own target, never
   // by time.
