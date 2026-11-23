@@ -840,7 +840,11 @@ async fn person_clicks(p: &Page, selector: &str) {
     p.hover_at(x, y).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     p.settle().await;
-    p.press_at(x, y).await;
+    // TF_PRESS_HOLD_MS: hold each press that long (the press-boundary reference runs use 50); unset, a fast press.
+    match std::env::var("TF_PRESS_HOLD_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0) {
+        Some(ms) => p.press_held(x, y, Duration::from_millis(ms)).await,
+        None => p.press_at(x, y).await,
+    }
 }
 async fn person_types(p: &Page, selector: &str, text: &str) {
     person_clicks(p, selector).await;

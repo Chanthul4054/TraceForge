@@ -5,14 +5,28 @@
 mod common;
 use common::{assert_handlers_within_budget, settled, Session};
 use serde_json::json;
+use std::time::Duration;
 use tf_capture::testkit::Server;
 use tf_model::*;
 
 async fn install(s: &Session, html: &str, script: &str) {
     s.page.eval(&format!("(() => {{ document.body.innerHTML = {}; {script}; return 1; }})()", serde_json::to_string(html).unwrap())).await;
 }
-async fn user_click(s: &Session, n: usize, sel: &str) -> Action {
-    s.page.click_like_a_user(sel).await;
+/// The press: as the testkit's `press_at` (1–6 ms), or held for a person's length of time (O3, proposal section 8, V5).
+async fn press_here(s: &Session, x: f64, y: f64, hold: Option<Duration>) {
+    match hold {
+        None => s.page.press_at(x, y).await,
+        Some(h) => s.page.press_held(x, y, h).await,
+    }
+}
+/// Point at `sel`, rest (its locator is checked ahead), press.
+async fn user_press(s: &Session, sel: &str, hold: Option<Duration>) {
+    let (x, y) = s.page.centre_of(sel).await;
+    s.page.hover_at(x, y).await;
+    press_here(s, x, y, hold).await;
+}
+async fn user_click(s: &Session, n: usize, sel: &str, hold: Option<Duration>) -> Action {
+    user_press(s, sel, hold).await;
     s.actions(n).await.pop().unwrap()
 }
 fn at_press(a: &Action) -> bool {
@@ -30,14 +44,24 @@ const RIPPLE: &str = "for (const b of document.querySelectorAll('.mui')) { b.add
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else() {
-    let server = Server::start(4631);
-    let s = Session::start("press", &server).await;
+    cases(4631, "press", None).await;
+}
+/// The same cases, every press held 50 ms: the length of a person's press, long enough for the resolver to check
+/// again during the press. Nothing it checks then may change these results (O3).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_cases_with_presses_held_50_ms() {
+    cases(4632, "press-50", Some(Duration::from_millis(50))).await;
+}
+
+async fn cases(port: u16, name: &str, hold: Option<Duration>) {
+    let server = Server::start(port);
+    let s = Session::start(name, &server).await;
     let mut n = 0;
 
     // 1. The ripple alone, as measured on the reference application: verified at the press.
     install(&s, r#"<button class="mui" id="t">Pay</button> <button class="mui">Cancel</button>"#, RIPPLE).await;
     n += 1;
-    let a = user_click(&s, n, "#t").await;
+    let a = user_click(&s, n, "#t", hold).await;
     show("1 ripple", &a);
     assert!(at_press(&a) && code(&a) == Some(PAY), "{:?} {}", a.resolution, a.ahead);
     assert!(a.ahead.starts_with("the press changed the page after the check"), "{}", a.ahead);
@@ -47,14 +71,14 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     install(&s, r#"<style>.twin{display:none} .pressed .twin{display:inline-block}</style><div id="bar"><button class="mui" id="t">Pay</button><button class="twin">Pay</button></div>"#,
         &format!("{RIPPLE}; document.querySelector('#t').addEventListener('mousedown', () => document.querySelector('#bar').classList.add('pressed'))")).await;
     n += 1;
-    let a = user_click(&s, n, "#t").await;
+    let a = user_click(&s, n, "#t", hold).await;
     show("2 press reveals a twin", &a);
     assert!(at_press(&a) && code(&a) == Some(PAY) && a.locator().unwrap().matches == 1, "{:?}", a.resolution);
 
     // 3. The press renames its own target: the evidence at the click is not what the locator was checked on.
     install(&s, r#"<button class="mui" id="t">Pay</button>"#, &format!("{RIPPLE}; document.querySelector('#t').addEventListener('mousedown', e => e.currentTarget.firstChild.data = 'Paying')")).await;
     n += 1;
-    let a = user_click(&s, n, "#t").await;
+    let a = user_click(&s, n, "#t", hold).await;
     show("3 press renames the target", &a);
     assert!(!at_press(&a) && code(&a) != Some(PAY), "{:?} {:?}", a.resolution, code(&a));
 
@@ -63,7 +87,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     let (x, y) = s.page.centre_of("#t").await;
     s.page.hover_at(x, y).await;
     s.page.eval("document.querySelector('#bar').classList.add('shown'); document.body.append(document.createElement('i')); 1").await;
-    s.page.press_at(x, y).await;
+    press_here(&s, x, y, hold).await;
     n += 1;
     let a = s.actions(n).await.pop().unwrap();
     show("4 change before the press", &a);
@@ -101,7 +125,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     // 7. The press replaces its target with a copy (a re-render with a new key). Chrome dispatched no click at all
     //    when this was measured; whatever it does, nothing may be verified at the press.
     install(&s, r#"<div id="w"><button class="mui" id="t">Pay</button></div>"#, "window.__c = 0; document.addEventListener('click', () => window.__c++, true); document.querySelector('#t').addEventListener('mousedown', e => { const c = e.currentTarget.cloneNode(true); e.currentTarget.replaceWith(c); })").await;
-    s.page.click_like_a_user("#t").await;
+    user_press(&s, "#t", hold).await;
     s.page.settle().await;
     let clicks = s.page.eval("window.__c").await.as_u64().unwrap();
     println!("7 press replaces the target: clicks dispatched {clicks}");
@@ -115,7 +139,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     // 8. A checkbox in a label, Material UI style: the input under a ripple.
     install(&s, r#"<label class="mui"><input type="checkbox" id="c"> Accept the terms</label>"#, RIPPLE).await;
     n += 1;
-    let a = user_click(&s, n, "#c").await;
+    let a = user_click(&s, n, "#c", hold).await;
     show("8 checkbox with a ripple", &a);
     assert!(at_press(&a) && code(&a) == Some("getByRole('checkbox', { name: 'Accept the terms' })"), "{:?} {:?}", a.resolution, code(&a));
 
@@ -124,7 +148,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     s.page.click_like_a_user("#f").await;
     s.page.call("Input.insertText", json!({"text": "lunch"})).await.unwrap();
     s.page.settle().await;
-    s.page.click_like_a_user("#t").await;
+    user_press(&s, "#t", hold).await;
     n += 2;
     let both = s.actions(n).await;
     let (fill, click) = (&both[n - 2], &both[n - 1]);
@@ -136,7 +160,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     // 10. A script clicks the pressed button from its own pointer-up handler: that click is not the press's.
     //     The trusted click that ends the press still is.
     install(&s, r#"<button class="mui" id="t">Pay</button>"#, &format!("{RIPPLE}; document.querySelector('#t').addEventListener('pointerup', e => e.currentTarget.click())")).await;
-    s.page.click_like_a_user("#t").await;
+    user_press(&s, "#t", hold).await;
     n += 2;
     let both = s.actions(n).await;
     let (scripted, trusted) = (&both[n - 2], &both[n - 1]);
@@ -148,7 +172,7 @@ async fn a_check_true_when_the_press_began_verifies_that_press_and_nothing_else(
     // 11. Control: a press that changes nothing is verified before the action, as today.
     install(&s, r#"<button id="t">Pay</button>"#, "").await;
     n += 1;
-    let a = user_click(&s, n, "#t").await;
+    let a = user_click(&s, n, "#t", hold).await;
     show("11 press with no effect", &a);
     assert!(matches!(a.resolution, Resolution::Verified { when: ResolvedWhen::BeforeAction, .. }) && a.ahead.is_empty(), "{:?} {}", a.resolution, a.ahead);
 

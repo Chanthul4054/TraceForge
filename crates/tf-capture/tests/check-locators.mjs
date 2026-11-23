@@ -21,6 +21,14 @@ for (const c of cases) {
     if (!ok) bad++;
     console.log(`${ok ? 'ok  ' : 'FAIL'} ${c.name}: page.${l.code} -> ${n} element(s), is the target: ${hit}; selector -> ${bySelector}`);
   }
+  // Locators that must NOT find the target, alone, on this page (boundary.rs: what a check made too late would give).
+  for (const code of c.wrong || []) {
+    const byCode = new Function('page', `return page.${code}`)(page);
+    const n = await byCode.count();
+    const hit = n === 1 && await byCode.evaluate(el => el === window.__target || el.contains(window.__target));
+    if (hit) bad++;
+    console.log(`${hit ? 'FAIL' : 'ok  '} ${c.name}: page.${code} -> ${n} element(s); must not be the target alone: ${!hit}`);
+  }
 }
 await browser.close();
 process.exit(bad ? 1 : 0);
