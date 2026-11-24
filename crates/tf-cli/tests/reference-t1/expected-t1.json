@@ -1,0 +1,40 @@
+{
+  "flow": "T1",
+  "frozen": "2026-11-24, from the live run against docker/getting-started-app@6b025fc53bc7b9bef435d6b09bcd1da5a871c9cc, before any recording or replay",
+  "start": {
+    "seed_rows_in_order": [
+      { "id": "00000000-0000-4000-8000-000000000001", "name": "Buy milk", "completed": false },
+      { "id": "00000000-0000-4000-8000-000000000002", "name": "Walk the dog", "completed": false }
+    ],
+    "url": "http://localhost:3000/"
+  },
+  "steps": [
+    "1 fill the \"New Item\" textbox with \"Pay rent\"",
+    "2 click \"Add Item\"",
+    "3 in the \"Buy milk\" row click \"Mark item as complete\"",
+    "4 in the \"Walk the dog\" row click \"Remove Item\""
+  ],
+  "api_exchanges_in_order": [
+    { "n": 1, "caused_by": "page load", "method": "GET", "path": "/items", "request_body": null, "status": 200, "content_type": "application/json",
+      "response": [{ "id": "00000000-0000-4000-8000-000000000001", "name": "Buy milk", "completed": false }, { "id": "00000000-0000-4000-8000-000000000002", "name": "Walk the dog", "completed": false }] },
+    { "n": 2, "caused_by": "step 2", "method": "POST", "path": "/items", "request_body": { "name": "Pay rent" }, "status": 200, "content_type": "application/json",
+      "response": { "id": "<a new uuid v4, different on every live run>", "name": "Pay rent", "completed": false } },
+    { "n": 3, "caused_by": "step 3", "method": "PUT", "path": "/items/00000000-0000-4000-8000-000000000001", "request_body": { "name": "Buy milk", "completed": true }, "status": 200, "content_type": "application/json",
+      "response": { "id": "00000000-0000-4000-8000-000000000001", "name": "Buy milk", "completed": true } },
+    { "n": 4, "caused_by": "step 4", "method": "DELETE", "path": "/items/00000000-0000-4000-8000-000000000002", "request_body": null, "status": 200, "content_type": "text/plain",
+      "response": "OK" }
+  ],
+  "application_files": "GET / (document), 3 stylesheets, 4 scripts, js/app.js fetched by XHR (Babel standalone), 2 Font Awesome fonts; all same-origin",
+  "third_party_requests_live": ["GET https://fonts.googleapis.com/css (stylesheet)", "GET https://fonts.gstatic.com/s/lato/... .woff2 (font)"],
+  "final_outcome": {
+    "row_count": 2,
+    "rows_in_order": [
+      { "name": "Buy milk", "state": "completed (row class `completed`, icon `far fa-check-square`)", "toggle_next_action": "Mark item as incomplete" },
+      { "name": "Pay rent", "state": "not completed (no `completed` class, icon `far fa-square`)", "toggle_next_action": "Mark item as complete" }
+    ],
+    "absent": ["Walk the dog"],
+    "new_item_textbox": "",
+    "submit_button": { "text": "Add Item", "disabled": true },
+    "empty_message_shown": false
+  }
+}

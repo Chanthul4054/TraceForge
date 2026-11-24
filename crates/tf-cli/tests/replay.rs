@@ -837,6 +837,10 @@ fn wait_up(port: u16, path: &str) {
 async fn person_clicks(p: &Page, selector: &str) {
     tokio::time::sleep(Duration::from_millis(400)).await;
     let (x, y) = p.centre_of(selector).await;
+    person_presses(p, x, y).await;
+}
+/// The rest of `person_clicks`, once the target's centre is known.
+async fn person_presses(p: &Page, x: f64, y: f64) {
     p.hover_at(x, y).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     p.settle().await;
@@ -1290,4 +1294,157 @@ async fn a_supplied_secret_is_in_no_failure_artefact() {
         assert!(!spied.join("test-results").exists() && files_holding(&spied, SECRET).is_empty(), "nothing of Playwright's output is in the project");
     }
     drop((renamed, inert));
+}
+
+/// A button in the T1 item row named `name`, located by reading the page only.
+async fn person_clicks_in_row(p: &Page, name: &str, button: &str) {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let at = p.eval(&format!(
+        "(() => {{ const row = [...document.querySelectorAll('.item')].find(r => r.querySelector('.name').textContent.trim() === {}); \
+           const b = row.querySelector({}).getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }})()",
+        serde_json::to_string(name).unwrap(), serde_json::to_string(button).unwrap())).await;
+    person_presses(p, at[0].as_f64().unwrap(), at[1].as_f64().unwrap()).await;
+}
+/// `node <args>`: (exit code, what it printed).
+fn node(args: &[&dyn AsRef<std::ffi::OsStr>]) -> (i32, String) {
+    let o = Command::new("node").args(args.iter().map(|a| -> &std::ffi::OsStr { (*a).as_ref() })).output().unwrap();
+    (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+/// Reference flow T1 of `docs/proposals/reference-flows.md` (a draft): `docker/getting-started-app` at `6b025fc`, a
+/// React page and its same-origin `/items` API on SQLite, checked out outside Git (`TF_REFERENCE_TODO`; setup in
+/// `tests/reference-t1/README.md`). Reset by `seed.mjs`, recorded with real input, generated through the binary;
+/// then the generated project runs once, unchanged, with the API process stopped and only the app's files served.
+/// A validation-only observer (`observer.cjs`, through `NODE_OPTIONS`) reads the replay page before it closes, and
+/// `check.cjs` holds its record to the outcome frozen from a live run (`expected-t1.json`): without exactly one
+/// record of this run and of the expected page, validation fails whatever Playwright says. The negative controls
+/// below show that: the record withheld, twice, from another run, of another page, and the page after step 3.
+///
+/// `TF_REFERENCE_TODO=<checkout> cargo test -p tf-cli --test replay reference_flow_t1 -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned todo app (TF_REFERENCE_TODO, see tests/reference-t1/README.md); run alone"]
+async fn reference_flow_t1() {
+    const COMMIT: &str = "6b025fc53bc7b9bef435d6b09bcd1da5a871c9cc";
+    const FROZEN_SHA256: &str = "815c05e8617610425f6067ca5c3f657c431971069a825f14802a37555ce4c1a5";
+    const PAGE: &str = "http://localhost:3000/";
+    let t1 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference-t1");
+    let (expected, check, manifest_js) = (t1.join("expected-t1.json"), t1.join("check.cjs"), t1.join("manifest.cjs"));
+    let app = PathBuf::from(std::env::var_os("TF_REFERENCE_TODO").expect("TF_REFERENCE_TODO: the todo app's checkout (tests/reference-t1/README.md)"));
+    let head = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&app).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), COMMIT, "the pinned commit");
+    assert!(app.join("node_modules/sqlite3").is_dir(), "npm ci has not been run in {}", app.display());
+    assert_eq!(node(&[&manifest_js, &expected]).1.trim(), FROZEN_SHA256, "expected-t1.json is the file frozen from the live run");
+    let frozen = json_file(&expected);
+    let playwright = json_file(&modules().join("@playwright/test/package.json"))["version"].as_str().unwrap().to_string();
+    let manifest = |dir: &Path| -> Value {
+        let (code, text) = node(&[&manifest_js, &dir]);
+        assert_eq!(code, 0, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let body = |path: &str| -> Value { serde_json::from_str(http_get(3000, path).unwrap().split("\r\n\r\n").nth(1).unwrap()).unwrap() };
+    assert!(http_get(3000, "/").is_none(), "port 3000 is in use");
+
+    // Reset, then the app with its API on the seeded database: the frozen starting state.
+    let root = temp_root("reference-t1");
+    let db = root.join("todo.db");
+    let (code, seeded) = node(&[&t1.join("seed.mjs"), &db]);
+    assert_eq!(code, 0, "{seeded}");
+    let api = Proc(Command::new("node").arg(app.join("src/index.js")).env("SQLITE_DB_LOCATION", &db).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    wait_up(3000, "/items");
+    assert_eq!(body("/items"), frozen["api_exchanges_in_order"][0]["response"], "the reset gives the frozen starting state");
+
+    // Record T1: a person adds an item, completes one, removes one.
+    let probe = format!("(() => {{ const module = {{}}; {}; return module.exports(); }})()", std::fs::read_to_string(t1.join("outcome.js")).unwrap());
+    let after_step_3 = root.join("page-after-step-3.json");
+    let saved = after_step_3.clone();
+    let rows = |pred: &str| format!("(() => {{ const r = [...document.querySelectorAll('.item')].map(e => [e.querySelector('.name').textContent.trim(), e.classList.contains('completed')]); return {pred}; }})()");
+    let o = record(RecordOptions { chrome: chrome_path().unwrap(), headless: true, url: PAGE.into(), data_dir: root.join("recording"), limits: Default::default(), write_delay: Duration::ZERO }, |live| async move {
+        let p = Page { cdp: live.cdp.clone(), session: live.page.clone() };
+        p.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})).await.unwrap();
+        p.wait_for(&rows("r.length === 2")).await;
+        p.settle().await;
+        person_types(&p, "input[placeholder='New Item']", "Pay rent").await;
+        person_clicks(&p, "form button[type='submit']").await;
+        p.wait_for(&rows("r.length === 3 && r[2][0] === 'Pay rent' && document.querySelector(\"input[placeholder='New Item']\").value === ''")).await;
+        person_clicks_in_row(&p, "Buy milk", "button.toggles").await;
+        p.wait_for(&rows("r[0][0] === 'Buy milk' && r[0][1] === true")).await;
+        // The page a replay that stopped here would leave: a negative control below.
+        std::fs::write(&saved, p.eval(&probe).await.to_string()).unwrap();
+        person_clicks_in_row(&p, "Walk the dog", ".remove button").await;
+        p.wait_for(&rows("r.length === 2 && !r.some(x => x[0] === 'Walk the dog')")).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    })
+    .await
+    .unwrap();
+    let s = &o.stats;
+    println!("=== T1 recorded: {} records, {} API exchanges; {} actions: {} verified before the action, {} at its press, {} after, {} unresolved ===", o.records, s.api_closed, s.actions, s.locators_before, s.locators_at_press, s.locators_after, s.locators_unresolved);
+    let (code, text, project) = generate(&o.session_dir, &[]);
+    println!("=== generate (exit {code}) ===\n{text}");
+    assert_eq!(code, 0, "T1 generates completely");
+    let before = manifest(&project);
+
+    // The API process stops; a server with only the app's files takes its port.
+    drop(api);
+    for _ in 0..50 {
+        if http_get(3000, "/").is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(http_get(3000, "/").is_none(), "the API process is gone");
+    let _files = Proc(Command::new("node").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spikes/static.js")).arg(app.join("src/static")).arg("3000").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    wait_up(3000, "/__hits");
+
+    // The generated project, unchanged, once, with the observer; Playwright's output and the logs outside the project.
+    let run = format!("t1-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis());
+    let observed = root.join("observer.ndjson");
+    let observer = t1.join("observer.cjs").to_string_lossy().replace('\\', "/");
+    let out = Command::new("node").arg(modules().join("@playwright/test/cli.js")).args(["test", "--reporter=json", "--output"]).arg(root.join("results")).current_dir(&project)
+        .env("TF_BASE", "http://localhost:3000").env("TF_REPLAY_LOG", root.join("replay.ndjson")).env("NODE_PATH", modules())
+        .env("NODE_OPTIONS", format!("--require \"{observer}\"")).env("TF_OBSERVER_OUT", &observed).env("TF_OBSERVER_RUN", &run)
+        .output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no JSON report ({e}):\n{}", String::from_utf8_lossy(&out.stderr)));
+    println!("=== replay, once, unchanged: Playwright {} (installed @playwright/test {playwright}), exit {:?}, stats {} ===", report["config"]["version"], out.status.code(), report["stats"]);
+    let validate = |log: &Path| node(&[&check, &expected, &log, &run, &PAGE]);
+    let (valid, text) = validate(&observed);
+    println!("=== validation (run {run}) ===\n{text}");
+    let hits = body("/__hits");
+    let (escaped, other): (Vec<&str>, Vec<&str>) = hits["last"].as_array().unwrap().iter().filter_map(Value::as_str).partition(|l| l.split(' ').nth(1).is_some_and(|p| p == "/items" || p.starts_with("/items/")));
+    println!("file server: {} files, {} pages, {} unexpected: {} escaped /items API request(s) {escaped:?}, {} other {other:?}", hits["files"], hits["pages"], hits["unexpected"], escaped.len(), other.len());
+    let after = manifest(&project);
+    println!("generated files (SHA-256), before and after the replay:");
+    for (f, h) in before.as_object().unwrap() {
+        println!("  {}  {f}{}", h.as_str().unwrap(), if after[f] == *h { "" } else { "  CHANGED" });
+    }
+    assert_eq!(report["config"]["version"], playwright.as_str(), "the Playwright that ran is the one installed");
+    assert!(out.status.success() && report["stats"]["expected"] == 1 && report["stats"]["unexpected"] == 0, "the generated test passed");
+    assert_eq!(valid, 0, "the observed replay page holds the frozen outcome");
+    assert_eq!(hits["unexpected"].as_u64().unwrap() as usize, escaped.len() + other.len(), "the file server remembers every unexpected request");
+    assert!(escaped.is_empty(), "no /items request reached the file server");
+    assert_eq!(before, after, "the replay changed no generated file and added none");
+
+    // Validation must fail without exactly one record of this run's page holding the outcome, though Playwright passed.
+    let records: Vec<Value> = std::fs::read_to_string(&observed).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let is_final = |r: &Value| r["t"] == "final" && r["run"] == run.as_str();
+    let with = |f: &dyn Fn(&Value) -> Vec<Value>| -> Vec<Value> { records.iter().flat_map(|r| if is_final(r) { f(r) } else { vec![r.clone()] }).collect() };
+    let edit = |k: &'static str, v: Value| move |r: &Value| {
+        let mut r = r.clone();
+        r[k] = v.clone();
+        vec![r]
+    };
+    let controls: [(&str, Vec<Value>); 5] = [
+        ("the outcome record withheld", with(&|_| vec![])),
+        ("the outcome record twice", with(&|r| vec![r.clone(), r.clone()])),
+        ("the outcome record from another run (stale)", with(&edit("run", json!("an-earlier-run")))),
+        ("the outcome record of another page", with(&edit("url", json!("http://localhost:3000/elsewhere")))),
+        ("the page as it was after step 3", with(&edit("outcome", json_file(&after_step_3)))),
+    ];
+    for (i, (name, lines)) in controls.into_iter().enumerate() {
+        let file = root.join(format!("negative-control-{i}.ndjson"));
+        std::fs::write(&file, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        let (code, text) = validate(&file);
+        let failed: Vec<&str> = text.lines().filter(|l| l.starts_with("FAIL")).collect();
+        println!("negative control, {name}: exit {code}; {}", failed.join(" | "));
+        assert_ne!(code, 0, "validation fails with {name}");
+    }
 }
