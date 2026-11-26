@@ -23,12 +23,15 @@
   // Locators come from Playwright's own selector engine, the code a generated test will run. Generating and
   // checking one is expensive (milliseconds on a small page, hundreds on a large one), so it NEVER happens in an
   // event handler. It happens in a task of its own:
-  //   * before the action, when the pointer rests on, or is pressed on, an element, or focus enters one; or
+  //   * before the action, when the pointer rests on, or is pressed on, an element, focus enters one, or typing in
+  //     the focused field pauses; or
   //   * after the action, from a queue, one job per task so that input gets a turn in between.
   // A result counts only if the page did not change between the check and the action: a MutationObserver is the
   // witness. For the actions a trusted press produces, "the action" is the moment the press began (A30; see the
-  // pointerdown handler). If the page changed, navigated, or the target is gone, the action is reported
-  // unresolved. Nothing is ever checked against another element and nothing is guessed.
+  // pointerdown handler), and only a check made before that moment counts (O3): a check made during the press sees
+  // the page after the press's own handlers, which a replay never resolves against. If the page changed,
+  // navigated, or the target is gone, the action is reported unresolved. Nothing is ever checked against another
+  // element and nothing is guessed.
   let pw = null, asked = 0;
   const want = () => { if (!asked) { asked = 1; send({ type: 'engine' }); } };
   if (document.readyState === 'complete') setTimeout(want, 0); else window.addEventListener('load', () => setTimeout(want, 0));
@@ -60,20 +63,26 @@
   const MAX_JOBS = 64;  // actions waiting for a locator; beyond this an action is reported unresolved at once
   const MAX_CACHE = 256; // checked elements remembered on a page that does not change; the oldest is forgotten first
   const RETRIES = 4;    // re-checks of a hovered or focused element on a page that keeps changing
-  const REST_MS = CONFIG.rest_ms === undefined ? 40 : CONFIG.rest_ms; // the pointer must rest this long before its element is checked ahead of a click
+  const REST_MS = CONFIG.rest_ms === undefined ? 40 : CONFIG.rest_ms; // the pointer, or typing in the focused field, must rest this long before its element is checked ahead
   const QUIET_MS = 30;  // the page must be quiet this long before a changed page is checked again
   const cache = new Map();                   // element -> { list, ms }, true for the page as it is right now
   const jobs = [];                           // { id, el, at, changed }, oldest first
   const keep = (el, entry) => {
     if (cache.size >= MAX_CACHE) { const [old, c] = cache.entries().next().value; if (c.ahead && !c.used) spec.unused++; cache.delete(old); }
+    const was = cache.get(el); if (was && was.ahead && !was.used && !was.held) spec.unused++; // replaced by a fresh check
+    entry.pressed = pressed; // how many presses had begun when this check was made (O3)
     cache.set(el, entry); checkedOnce.add(el);
   };
+  // A check describes its element only in the state it was checked in: a field typed into since then (no mutation
+  // record shows that) is checked again before it counts as checked ahead.
+  const fresh = el => { const c = cache.get(el); return !!c && !differs(c.state, stateOf(el)); };
   const hot = { pointer: null, focus: null }; // where the next action is likely to land
   let watching = false, scheduled = false, retries = 0, rest = 0, quiet = 0;
   // Accounting of work done ahead of actions: checks made, their cost, and how many were thrown away unused.
   const spec = { runs: 0, ms: 0, unused: 0 };
   const checkedOnce = new WeakSet(); // elements that had a result at some point
   let lastChange = '';               // what last changed the page, for the record of why a result was lost
+  let seen = 0, pressed = 0;         // changes seen and trusted presses begun so far: counters, compared by O3
 
   // What a locator check depends on that no mutation record reports.
   // 1. State of the target held in properties. Read inside event handlers, so property reads only: asking
@@ -101,6 +110,7 @@
   };
 
   const changed = recs => {
+    seen++;
     const r = recs && recs[0];
     if (r) lastChange = `${r.type} on <${(r.target.nodeName || '').toLowerCase()}${r.target.id ? '#' + r.target.id : ''}>${r.attributeName ? ' [' + r.attributeName + ']' : ''}`;
     for (const c of cache.values()) if (c.ahead && !c.used && !c.held) spec.unused++; // held by a press: it may still serve
@@ -148,7 +158,7 @@
         send({ type: 'locators', id: job.id, status: 'verified', locators: list, resolve_ms, queued_ms });
       }
     } else {
-      const el = [hot.pointer, hot.focus].find(el => el && el.isConnected && !cache.has(el));
+      const el = [hot.pointer, hot.focus].find(el => el && el.isConnected && !fresh(el));
       if (el) {
         watch(el); watchShadows(); flush();
         const t0 = performance.now(), list = locators(el), ms = performance.now() - t0;
@@ -156,9 +166,10 @@
         spec.runs++; spec.ms += ms;
       }
     }
-    if (jobs.length || [hot.pointer, hot.focus].some(el => el && el.isConnected && !cache.has(el) && retries < RETRIES)) schedule();
+    if (jobs.length || [hot.pointer, hot.focus].some(el => el && el.isConnected && !fresh(el) && retries < RETRIES)) schedule();
     else {
-      if (!cache.size) { observer.disconnect(); watching = false; roots.clear(); } // nothing to protect: stop watching the page
+      // Nothing to protect: stop watching the page. Not during a press, whose changes O3 must see.
+      if (!cache.size && !press) { observer.disconnect(); watching = false; roots.clear(); }
       if (spec.runs || spec.unused) { send({ type: 'spec', runs: spec.runs, ms: spec.ms, unused: spec.unused }); spec.runs = spec.ms = spec.unused = 0; }
     }
   };
@@ -234,13 +245,18 @@
     const now = stateOf(el), before = { ...now };
     if ((o.type === 'check' || o.type === 'uncheck') && el.type === 'checkbox') before.checked = !now.checked;
     const own = el.type === 'radio' ? 'checked' : (o.type === 'fill' || o.type === 'select') ? 'value' : null;
-    // A30: the press that produced this action began on a page the check still described. Only the click that
-    // ends the press on the pressed element, and the change of the field the press blurred, and only if the
-    // target's evidence is what it was when the press began. Used once.
+    // The press that produced this action, if a trusted press did: the click that ends it on the pressed element, or
+    // on the common ancestor it lands on when the press was released on another element, or the change of the text
+    // field it blurred (A30). Any other action has none and keeps the rule before.
+    const p = !(e && e.isTrusted) ? null : o.type === 'fill' && e.type === 'change' && document.activeElement !== el ? (press && press.f === el ? press : null) : e.type === 'click' && e.detail > 0 ? (released && (released.el === el || releasedOn(released, e)) ? released : null) : null;
+    if (p && ready && ready.pressed >= p.n) ready = null; // O3: checked after the press began, on a page a replay never sees
+    // A30: the press began on a page the check still described, and the target's evidence is what it was when the
+    // press began. Used once, and only for the element it was noted for: never for the ancestor a press released
+    // elsewhere clicks.
     let atPress = null;
-    if (!ready && e && e.isTrusted) {
-      const p = o.type === 'fill' && e.type === 'change' && document.activeElement !== el ? press && press.field : e.type === 'click' && e.detail > 0 ? released && released.target : null;
-      if (p && p.entry && p.el === el && p.ev === JSON.stringify(o.target)) { ready = atPress = p.entry; p.entry = null; }
+    if (!ready && p) {
+      const n = o.type === 'fill' ? p.field : p.target;
+      if (n && n.el === el && n.entry && n.ev === JSON.stringify(o.target)) { ready = atPress = n.entry; n.entry = null; }
     }
     const drift = ready && differs(ready.state, before, own);
     if (drift) ready = null; // checked ahead on a target that has since changed in a way no mutation record shows
@@ -251,6 +267,8 @@
     // Why nothing was ready, for the record: this is what decides whether the action can still be verified.
     else o.ahead = drift ? `checked ahead, but the target changed since (${drift})` : !pw ? 'the locator engine was not loaded yet' : !SPECULATE ? 'checking ahead is switched off' : checkedOnce.has(el) ? `checked ahead, but the page changed since (${lastChange})` : (hot.pointer === el || hot.focus === el) ? 'the check ahead had not run yet' : 'no pointer or focus signalled this element';
     if (ready) {}
+    // O3: a check made now would see the page after the press's own changes; only one from before the press counts.
+    else if (p && seen > p.seen) { o.status = 'unresolved'; o.reason = 'the press changed the page, and no check from before it verifies this action'; }
     else if (jobs.length >= MAX_JOBS) { o.status = 'unresolved'; o.reason = 'too many actions were waiting for a locator'; }
     else { watch(el); jobs.push({ id: o.id, el, at: t0, changed: false, state: now }); schedule(); }
     retries = 0;
@@ -277,30 +295,51 @@
     begin({ type: 'fill', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el, e);
   };
 
-  window.addEventListener('input', e => { const el = origin(e); if (el && el.tagName && isText(el)) dirty.add(el); }, true);
+  window.addEventListener('input', e => {
+    const el = origin(e); if (!el || !el.tagName || !isText(el)) return;
+    dirty.add(el);
+    // The field's new value is the page an Enter that follows is replayed against: check it again once typing rests.
+    if (el === hot.focus) { clearTimeout(rest); rest = setTimeout(() => { rest = 0; schedule(); }, REST_MS); }
+  }, true);
 
   // A30's press boundary. A replay resolves a click's target before it presses (DAY8.md 4.2), so the page a check
   // must describe is the page as it was when the press began. Here, before any page handler, the changes seen so
   // far are counted, and the checks of the pressed element and of the focused text field are noted if they still
   // hold, with each one's evidence. What the press then does (a ripple, the blur of the field) cannot void them
   // for the actions this press produces; anything before it still does. A keyboard or scripted click has no press.
+  // O3: the press is numbered and the changes seen so far are counted, after the flush and before any page handler,
+  // and the page is watched from here even if nothing was, so that a change the press makes is always seen.
   let press = null, released = null;
   const holds = x => { const c = x && pw && cache.get(x); return c && !differs(c.state, stateOf(x), isText(x) ? 'value' : null) ? c : null; };
   const note = x => { const entry = holds(x); if (entry) entry.held = 1; return entry ? { el: x, entry, ev: JSON.stringify(evidence(x)) } : null; };
   window.addEventListener('pointerdown', e => {
-    enter = null; press = released = null;
+    enter = null;
+    if (e.isTrusted) press = released = null; // only the browser's own pointer events begin, end or cancel a press
     if (e.isTrusted && e.button === 0 && e.isPrimary) {
       const t0 = performance.now();
       flush();
       const at = origin(e), el = at && at.closest && (at.closest(ACTIONABLE) || at), f = document.activeElement;
-      press = { target: el && el.tagName ? note(el) : null, field: f && f !== el && f.tagName && isText(f) ? note(f) : null };
+      const t = el && el.tagName ? el : null, field = f && f !== el && f.tagName && isText(f) ? f : null;
+      for (const x of [t, field]) if (x) watch(x);
+      press = { el: t, f: field, n: ++pressed, seen, down: at, target: t && note(t), field: field && note(field) };
       intent_ms = Math.max(intent_ms, performance.now() - t0); // reported as an intent handler's time
     }
     intent('pointer', e, true);
   }, true);
   // The click that ends the press follows its pointer-up in the same task; a later click is not the press's.
-  window.addEventListener('pointerup', () => { const p = released = press; press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
-  window.addEventListener('pointercancel', () => { press = released = null; }, true);
+  window.addEventListener('pointerup', e => { if (!e.isTrusted) return; const p = released = press; if (p) p.up = origin(e); press = null; setTimeout(() => { if (released === p) released = null; }, 0); }, true);
+  window.addEventListener('pointercancel', e => { if (e.isTrusted) press = released = null; }, true);
+  // Released on another element, the press's click lands on the nearest common ancestor of where the pointer went
+  // down and where it came up (UI Events). It is recognised by those two elements and the click's own target, never
+  // by time.
+  const parentOf = n => n.parentNode instanceof ShadowRoot ? n.parentNode.host : n.parentNode;
+  const releasedOn = (p, e) => {
+    if (!p.down || !p.up || p.down === p.up) return false;
+    const up = new Set();
+    for (let n = p.up; n; n = parentOf(n)) up.add(n);
+    for (let n = p.down; n; n = parentOf(n)) if (up.has(n)) return n === origin(e);
+    return false;
+  };
 
   window.addEventListener('click', e => {
     const at = origin(e);

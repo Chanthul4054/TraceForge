@@ -484,6 +484,21 @@ impl Page {
         })
         .await
     }
+    /// Press and hold where the pointer already is, then release: a person's press. The release is sent `hold`
+    /// after the press was sent, timed by a spin rather than a timer (a timer overshoots by milliseconds on Windows,
+    /// and waiting for the press call to return would add the page's own handling of it). The page's events can
+    /// still be created late, so a test that needs the duration measures it in the page.
+    pub async fn press_held(&self, x: f64, y: f64, hold: Duration) {
+        self.bounded("press_held", &format!("x {x:.0}, y {y:.0}, {} ms", hold.as_millis()), HELPER_BUDGET, async {
+            let sent = Instant::now();
+            self.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})).await.unwrap();
+            while Instant::now() < sent + hold {
+                tokio::task::yield_now().await;
+            }
+            self.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})).await.unwrap();
+        })
+        .await
+    }
     /// The typed text is never part of what a deadline message says.
     pub async fn type_into(&self, selector: &str, text: &str) {
         self.bounded("type_into", selector, HELPER_BUDGET, async {
