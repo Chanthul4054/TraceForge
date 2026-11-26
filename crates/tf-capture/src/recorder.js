@@ -23,7 +23,8 @@
   // Locators come from Playwright's own selector engine, the code a generated test will run. Generating and
   // checking one is expensive (milliseconds on a small page, hundreds on a large one), so it NEVER happens in an
   // event handler. It happens in a task of its own:
-  //   * before the action, when the pointer rests on, or is pressed on, an element, or focus enters one; or
+  //   * before the action, when the pointer rests on, or is pressed on, an element, focus enters one, or typing in
+  //     the focused field pauses; or
   //   * after the action, from a queue, one job per task so that input gets a turn in between.
   // A result counts only if the page did not change between the check and the action: a MutationObserver is the
   // witness. For the actions a trusted press produces, "the action" is the moment the press began (A30; see the
@@ -62,15 +63,19 @@
   const MAX_JOBS = 64;  // actions waiting for a locator; beyond this an action is reported unresolved at once
   const MAX_CACHE = 256; // checked elements remembered on a page that does not change; the oldest is forgotten first
   const RETRIES = 4;    // re-checks of a hovered or focused element on a page that keeps changing
-  const REST_MS = CONFIG.rest_ms === undefined ? 40 : CONFIG.rest_ms; // the pointer must rest this long before its element is checked ahead of a click
+  const REST_MS = CONFIG.rest_ms === undefined ? 40 : CONFIG.rest_ms; // the pointer, or typing in the focused field, must rest this long before its element is checked ahead
   const QUIET_MS = 30;  // the page must be quiet this long before a changed page is checked again
   const cache = new Map();                   // element -> { list, ms }, true for the page as it is right now
   const jobs = [];                           // { id, el, at, changed }, oldest first
   const keep = (el, entry) => {
     if (cache.size >= MAX_CACHE) { const [old, c] = cache.entries().next().value; if (c.ahead && !c.used) spec.unused++; cache.delete(old); }
+    const was = cache.get(el); if (was && was.ahead && !was.used && !was.held) spec.unused++; // replaced by a fresh check
     entry.pressed = pressed; // how many presses had begun when this check was made (O3)
     cache.set(el, entry); checkedOnce.add(el);
   };
+  // A check describes its element only in the state it was checked in: a field typed into since then (no mutation
+  // record shows that) is checked again before it counts as checked ahead.
+  const fresh = el => { const c = cache.get(el); return !!c && !differs(c.state, stateOf(el)); };
   const hot = { pointer: null, focus: null }; // where the next action is likely to land
   let watching = false, scheduled = false, retries = 0, rest = 0, quiet = 0;
   // Accounting of work done ahead of actions: checks made, their cost, and how many were thrown away unused.
@@ -153,7 +158,7 @@
         send({ type: 'locators', id: job.id, status: 'verified', locators: list, resolve_ms, queued_ms });
       }
     } else {
-      const el = [hot.pointer, hot.focus].find(el => el && el.isConnected && !cache.has(el));
+      const el = [hot.pointer, hot.focus].find(el => el && el.isConnected && !fresh(el));
       if (el) {
         watch(el); watchShadows(); flush();
         const t0 = performance.now(), list = locators(el), ms = performance.now() - t0;
@@ -161,7 +166,7 @@
         spec.runs++; spec.ms += ms;
       }
     }
-    if (jobs.length || [hot.pointer, hot.focus].some(el => el && el.isConnected && !cache.has(el) && retries < RETRIES)) schedule();
+    if (jobs.length || [hot.pointer, hot.focus].some(el => el && el.isConnected && !fresh(el) && retries < RETRIES)) schedule();
     else {
       // Nothing to protect: stop watching the page. Not during a press, whose changes O3 must see.
       if (!cache.size && !press) { observer.disconnect(); watching = false; roots.clear(); }
@@ -290,7 +295,12 @@
     begin({ type: 'fill', secret, value: secret ? null : el.value, name: el.name || el.id || '' }, el, e);
   };
 
-  window.addEventListener('input', e => { const el = origin(e); if (el && el.tagName && isText(el)) dirty.add(el); }, true);
+  window.addEventListener('input', e => {
+    const el = origin(e); if (!el || !el.tagName || !isText(el)) return;
+    dirty.add(el);
+    // The field's new value is the page an Enter that follows is replayed against: check it again once typing rests.
+    if (el === hot.focus) { clearTimeout(rest); rest = setTimeout(() => { rest = 0; schedule(); }, REST_MS); }
+  }, true);
 
   // A30's press boundary. A replay resolves a click's target before it presses (DAY8.md 4.2), so the page a check
   // must describe is the page as it was when the press began. Here, before any page handler, the changes seen so

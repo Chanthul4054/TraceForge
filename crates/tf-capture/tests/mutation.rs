@@ -7,6 +7,7 @@
 mod common;
 use common::{assert_handlers_within_budget, settled, Session};
 use serde_json::json;
+use tf_capture::capture::Resolver;
 use tf_capture::testkit::Server;
 use tf_model::*;
 
@@ -55,6 +56,72 @@ async fn input_value_property_changes() {
     show("value cleared by the page's own handler before the check:", &fill);
     assert!(matches!(&fill.resolution, Resolution::Unresolved { reason } if reason.contains("target changed") && reason.contains("value")), "{:?}", fill.resolution);
     assert_eq!(fill.value.as_deref(), Some("milk"), "what was typed is still recorded");
+    finish(s).await;
+}
+
+/// Focus `#tags` (it is checked ahead), type, wait for the recorder if `settle`, run `change`, press Enter: the
+/// fill and the key press.
+async fn type_then_enter(s: &Session, script: &str, settle: bool, change: &str, n: usize) -> (Action, Action) {
+    install(s, r#"<input id="tags" aria-label="Tags"><div class="tag-list"></div>"#, script).await;
+    // Not `hover_at`, which waits for the recorder: with a long rest it would wait out the rest.
+    let (x, y) = s.page.centre_of("#tags").await;
+    s.page.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "none"})).await.unwrap();
+    s.page.press_at(x, y).await;
+    s.page.settle().await;
+    s.page.call("Input.insertText", json!({"text": "tf-ref"})).await.unwrap();
+    if settle { s.page.settle().await; }
+    s.page.eval(&format!("(() => {{ {change}; return 1; }})()")).await;
+    for t in ["keyDown", "keyUp"] {
+        s.page.call("Input.dispatchKeyEvent", json!({"type": t, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": if t == "keyDown" { "\r" } else { "" }})).await.unwrap();
+    }
+    let mut a = s.actions(n).await;
+    let press = a.pop().unwrap();
+    (a.pop().unwrap(), press)
+}
+fn unresolved(a: &Action) -> &str {
+    match &a.resolution { Resolution::Unresolved { reason } => reason, _ => "" }
+}
+
+/// C1 record 42: Enter in a field typed into since its check. A replay presses Enter on the field as the typing left
+/// it, and typing changes only the field's value, which no mutation record shows: the field is checked again once
+/// typing rests, and only that check can verify the key press. With no such check (the rest outlasts the test), or
+/// with the field changed after it, the key press keeps the rule before.
+#[tokio::test(flavor = "multi_thread")]
+async fn enter_after_typing_is_checked_as_typed() {
+    // As the C1 editor does: Enter adds the typed tag beside the field and empties it.
+    const ADDS_TAG: &str = "document.getElementById('tags').addEventListener('keypress', e => { if (e.key !== 'Enter') return; e.preventDefault(); \
+        const t = document.createElement('span'); t.textContent = e.target.value; document.querySelector('.tag-list').append(t); e.target.value = ''; })";
+    // Enter replaces the field with a new one.
+    const REPLACES: &str = "document.getElementById('tags').addEventListener('keypress', e => { if (e.key !== 'Enter') return; e.preventDefault(); \
+        const n = document.createElement('input'); n.id = 'tags'; n.setAttribute('aria-label', 'Tags'); e.target.replaceWith(n); n.focus(); })";
+    const TAGS: Option<&str> = Some("getByRole('textbox', { name: 'Tags' })");
+    let server = Server::start(4509);
+    let s = Session::start("mut-typed", &server).await;
+    let (fill, press) = type_then_enter(&s, ADDS_TAG, true, "", 2).await;
+    show("typed, paused, Enter adds a tag: the fill", &fill);
+    show("typed, paused, Enter adds a tag: the key press", &press);
+    assert!(before(&fill) && fill.locator().map(|l| l.code.as_str()) == TAGS, "{:?}", fill.resolution);
+    assert!(before(&press) && press.locator().map(|l| l.code.as_str()) == TAGS && press.ahead.is_empty(), "{:?} {}", press.resolution, press.ahead);
+    // What Enter then does to the page is after the moment a replay resolves the field: a replaced field too.
+    let (_, press) = type_then_enter(&s, REPLACES, true, "", 4).await;
+    show("typed, paused, Enter replaces the field: the key press", &press);
+    assert!(before(&press) && press.locator().map(|l| l.code.as_str()) == TAGS, "{:?}", press.resolution);
+    // The field's value set by a script after the new check: that check no longer describes the field.
+    let (_, press) = type_then_enter(&s, ADDS_TAG, true, "document.getElementById('tags').value = 'TF-REF'", 6).await;
+    show("typed, paused, value set by a script, Enter: the key press", &press);
+    assert!(!before(&press) && press.ahead.contains("target changed since (value)") && unresolved(&press) == "the page changed before the target could be verified", "{:?} {}", press.resolution, press.ahead);
+    finish(s).await;
+
+    // Enter before typing rests: the only check is from before typing, as in the C1 recording.
+    let s = Session::start_with("mut-typed-norest", &server, Resolver { speculate: true, rest_ms: 60_000 }).await;
+    let (fill, press) = type_then_enter(&s, ADDS_TAG, false, "", 2).await;
+    show("typed, no rest, Enter adds a tag: the fill", &fill);
+    show("typed, no rest, Enter adds a tag: the key press", &press);
+    assert!(before(&fill) && fill.locator().map(|l| l.code.as_str()) == TAGS, "{:?}", fill.resolution);
+    assert!(press.ahead.contains("target changed since (value)") && unresolved(&press) == "the page changed before the target could be verified", "{:?} {}", press.resolution, press.ahead);
+    let (_, press) = type_then_enter(&s, REPLACES, false, "", 4).await;
+    show("typed, no rest, Enter replaces the field: the key press", &press);
+    assert!(press.ahead.contains("target changed since (value)") && unresolved(&press) == "the target was removed before it could be verified", "{:?} {}", press.resolution, press.ahead);
     finish(s).await;
 }
 

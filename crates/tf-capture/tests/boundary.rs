@@ -433,10 +433,12 @@ async fn actions_no_press_produced_keep_the_rule_before() {
         println!("{what:<44} {:<14} {:<48} | {}", when(a), code(a).unwrap_or("-"), if reason(a).is_empty() { &a.ahead } else { reason(a) });
     }
     let (log, stats) = s.end().await;
-    // The same results as before O3 (they were measured at 30f6772 with this test, before the change).
+    // The same results as before O3 (they were measured at 30f6772 with this test, before the change), except the
+    // key press: after_action then, it is now verified by the field's check made again once typing rested
+    // (mutation.rs, enter_after_typing_is_checked_as_typed).
     assert!(when(&key_click) == "after_action" && code(&key_click) == Some(PAY), "{:?} {:?}", key_click.resolution, code(&key_click));
     assert!(both[1].action == ActionKind::Fill && when(&both[1]) == "before_action" && code(&both[1]) == Some("getByRole('textbox', { name: 'Search' })"), "{:?}", both[1].resolution);
-    assert!(both[2].action == ActionKind::Press && when(&both[2]) == "after_action" && both[2].ahead.contains("target changed since (value)"), "{:?} {}", both[2].resolution, both[2].ahead);
+    assert!(both[2].action == ActionKind::Press && when(&both[2]) == "before_action" && code(&both[2]) == Some("getByRole('textbox', { name: 'Search' })") && both[2].ahead.is_empty(), "{:?} {}", both[2].resolution, both[2].ahead);
     assert!(when(&scripted) == "before_action" && code(&scripted) == Some(PAY), "{:?}", scripted.resolution);
     assert_handlers_within_budget(&settled(&log), &stats);
 }
