@@ -12,7 +12,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tf_model::{Action, Event, Exchange, Headers, Locator, Resolution};
 
 /// A serialized record that has passed the redactor. The field is private: there is no other constructor.
@@ -71,14 +71,21 @@ fn looks_opaque(t: &str) -> bool {
     t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') || entropy(t) >= OPAQUE_MIN_ENTROPY
 }
 
+/// A word written the way names are: lowercase, or capitalised parts of four letters or more (`TraceForge`,
+/// `ArticlesList`, `editArticle`). Random letters rarely fall that way: of the random base64url tokens in
+/// `random_base64url_tokens_leak_no_more_than_the_ones_without_a_digit`, 1.78% of 24 characters go unredacted (1.54%
+/// with lowercase words alone), 0.50% of 32 (0.48%), and 0.12% of 43, as before.
+static READABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[a-z]+|[a-z]*(?:[A-Z][a-z]{3,})+)$").unwrap());
+
 /// The part of a candidate that could be a random value: without the readable words in front of it.
 /// `notification-mark-read-8NnQy36xaMtB` is a label and a 12-character record id, and a 12-character id is
-/// below the threshold wherever else it appears (the same id stands unredacted in its URL). Only lowercase
-/// words at the front are set aside, and none at all if they name something sensitive (`api-key-...`).
+/// below the threshold wherever else it appears (the same id stands unredacted in its URL). So are the slug of a
+/// title, `TraceForge-reference-article-3f1f6b6a`, and a bundler's chunk name, `EditArticle-DVv3WbXa`. Only
+/// READABLE words at the front are set aside, and none at all if they name something sensitive (`api-key-...`).
 fn unlabelled<'a>(t: &'a str, key_re: &Regex) -> &'a str {
     let mut rest = t;
     while let Some(i) = rest.find(['-', '_']) {
-        if i == 0 || !rest[..i].bytes().all(|b| b.is_ascii_lowercase()) {
+        if i == 0 || !READABLE.is_match(&rest[..i]) {
             break;
         }
         rest = &rest[i + 1..];
@@ -563,7 +570,9 @@ mod tests {
     #[test] fn labelled_short_ids_are_not_secrets_and_labelled_secrets_still_are() {
         let loc = |text: &str| Locator { kind: LocatorKind::Preferred, selector: format!("[data-test=\"{text}\"]"), code: format!("locator('[data-test=\"{text}\"]')"), matches: 1, hits_target: true };
         let verified = Resolution::Verified { when: ResolvedWhen::BeforeAction, resolve_ms: 1.0, queued_ms: 0.0 };
-        for id in ["notification-mark-read-8NnQy36xaMtB", "notification-mark-read-mq-7Xnl-74JR", "bankaccount-list-item-jwWXygo22", "transaction_item_183VHWyuQMS", "user-settings-form-step2-field"] {
+        for id in ["notification-mark-read-8NnQy36xaMtB", "notification-mark-read-mq-7Xnl-74JR", "bankaccount-list-item-jwWXygo22", "transaction_item_183VHWyuQMS", "user-settings-form-step2-field",
+                   // Reference flow C1: an article's slug (its title keeps its capitals) and two of the frontend's chunk names.
+                   "TraceForge-reference-article-3f1f6b6a", "ArticlesList-cVoAh3NE", "EditArticle-DVv3WbXa"] {
             let mut r = Redactor::new();
             let mut a = Action { id: 1, locators: vec![loc(id)], resolution: verified.clone(), ..Default::default() };
             r.action(&mut a);
@@ -572,8 +581,15 @@ mod tests {
             let url = format!("http://a.test/notifications/{}", id.rsplit('-').next().unwrap());
             assert_eq!(r.url(&url), url);
         }
-        // Still secrets: a long random part behind the words, words that name a secret, no words at all, known shapes.
-        for secret in ["session-8NnQy36xaMtB8NnQy36xaMtB", "prod-key-3f2a9c1e7b4d4e8a9c2f1a5b7d3e9f60", "api-key-8NnQy36xaMtB1234", "auth_token_8NnQy36xaMtB1234", "user-secret-8NnQy36xaMtB1234", S,
+        // Where C1 met the slug: in the answer that created the article, then in the URLs that read it.
+        let mut r = Redactor::new();
+        let created = r#"{"article":{"slug":"TraceForge-reference-article-3f1f6b6a","title":"TraceForge reference article"}}"#;
+        assert_eq!((r.body("application/json", created).as_str(), r.url("http://a.test/api/articles/TraceForge-reference-article-3f1f6b6a/comments").as_str(), r.secrets_seen()),
+                   (created, "http://a.test/api/articles/TraceForge-reference-article-3f1f6b6a/comments", 0));
+        // Still secrets: a long random part behind the words (lowercase or capitalised), words that name a secret,
+        // letters in random case in front, no words at all, known shapes.
+        for secret in ["session-8NnQy36xaMtB8NnQy36xaMtB", "Session-8NnQy36xaMtB8NnQy36xaMtB", "prod-key-3f2a9c1e7b4d4e8a9c2f1a5b7d3e9f60", "api-key-8NnQy36xaMtB1234", "ApiKey-8NnQy36xaMtB0123abcd",
+                       "auth_token_8NnQy36xaMtB1234", "AuthToken_8NnQy36xaMtB1234", "user-secret-8NnQy36xaMtB1234", "xKqWzPvR-8NnQy36xaMtB", S,
                        "8NnQy36xaMtB-W0NefbvUhE5h", "3f2a9c1e-7b4d-4e8a-9c2f-1a5b7d3e9f60", "ghp_0123456789abcdefghijABCDEFGHIJ", "sk_live_abcdefgh12345678"] {
             let mut r = Redactor::new();
             let mut a = Action { id: 1, locators: vec![loc(secret)], resolution: verified.clone(), ..Default::default() };
@@ -588,7 +604,7 @@ mod tests {
         let mut r = Redactor::new();
         for t in ["8NnQy36xaMtB1234", "myapp-live-8NnQy36xaMtB1234"] { assert!(r.text(&format!("v {t} end")).contains(t), "{t}"); }
     }
-    /// Setting words aside must not open a hole for random tokens that happen to begin with lowercase letters and a dash.
+    /// Setting words aside must not open a hole for random tokens that happen to begin with a run of letters and a dash.
     #[test] fn random_base64url_tokens_leak_no_more_than_the_ones_without_a_digit() {
         const B64URL: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
         for (len, limit) in [(24, 2.5), (32, 0.6), (43, 0.2)] {
