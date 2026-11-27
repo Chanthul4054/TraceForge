@@ -18,7 +18,7 @@ DESIGN.md §8 defines the reference set as "three open-source apps run locally f
 | Flow | App | What the user does | Distinguishing final outcome |
 |---|---|---|---|
 | **T1** | Todo: `docker/getting-started-app` | Add an item, complete one, remove one (4 steps) | Exactly two rows: "Buy milk" **completed** (its toggle's next action is "Mark item as incomplete") and "Pay rent" **not completed** (next action "Mark item as complete"); "Walk the dog" gone. Piloted (section 11) |
-| **C1** | Conduit: Vue 3 frontend + Nitro backend | Sign in, write and publish an article with a tag (10 steps) | The article page: heading "TraceForge reference article", tag "tf-ref", author-only Edit and Delete buttons |
+| **C1** | Conduit: Vue 3 frontend + Nitro backend | Sign in, write and publish an article with a tag (10 steps) | The article page: heading "TraceForge reference article", tag "tf-ref", author-only Edit and Delete buttons. Piloted (section 12): generation incomplete, and the replay stops at the Enter that adds the tag |
 | **C2** | Conduit: same | Sign in, open the seeded article, edit its title, comment, delete it (11 steps) | The global feed reached through the delete: "No articles are here... yet." |
 | **D1** | Dashboard: `bull-board` 9.14.0 | Open a queue, choose Waiting, go to page 3 (3 steps) | Exactly the five oldest of 25 waiting jobs, page 3 selected |
 | **D2** | Dashboard: same | Retry a failed job, confirm, open Completed, open the job once a poll shows it (6 steps) | The retried job listed under Completed with its data, which only a poll delivers |
@@ -210,6 +210,8 @@ The pilot's checker failed the live page as it stood after step 3, on three chec
 The two rows have identically named buttons. In the pilot recording, TraceForge verified step 3 as `getByRole('button', { name: 'Mark item as complete' }).first()` and step 4 as `getByRole('button', { name: 'Remove Item' }).nth(1)`: positional locators that hold because replay serves the recorded order [F pilot].
 
 ### C1 — Conduit: sign in and publish an article
+
+> Piloted on 2026-11-24 (section 12). The expectations frozen from that live run supersede the tables below where they differ: the 9th exchange, the slug's letter case, and the doubled author-only controls.
 
 Start: the C1 seed; open `http://localhost:3000/#/`.
 
@@ -581,3 +583,123 @@ Four of the eight files differ from the pilot's. They carry values specific to t
 - **Not the acceptance run.** There is no ten-repeat run, so neither A3 nor A4 was assessed.
 - **Browser-owned traffic remains unmeasured.** The harness samples no network traffic. Page-level attempts are blocked inside the browser and appear in the replay log, but Chrome's own connections and all UDP, QUIC and DNS traffic are not observed (7.1, D6, D7).
 - **Not run:** the Cypress RWA tests after the `person_clicks` split, the other apps and flows, machine-wide network changes, and elevated tracing.
+
+## 12. Pilot: C1, 2026-11-24
+
+One functional pilot, diagnostic only. C2, the ten-repeat batch, and A3 and A4 acceptance remain separate.
+
+TraceForge under test: commit `5dc84a4230e443370491d282f0cc791d7310114c`, whose recorder, generator and replay helper were used as committed. The C1 recording driver, observer and checker are scratch-only, outside the repository, as T1's were before section 11.1. So are the upstream checkouts, the dependencies and Bun, the database, the synthetic credentials, the recording, the generated project and the logs. No password or token appears in any output checked.
+
+### Setup and reset [F]
+
+| What | Command (in scratch) | Result |
+|---|---|---|
+| Pins | `git clone` both repos, `git checkout --detach <pin>`, `git rev-parse HEAD` | frontend `741c215ef0f674f90fcb03c5493a1b3a3a7f1b03`, backend `80a168e455e78cb6f8c17f2d87af4a9ff3616b35`: both match |
+| Bun, scratch-local | `npm install --prefix <scratch>/tools/bun bun@1.4.5` | `node_modules/bun/bin/bun.exe` reports 1.4.5 (revision `a7733435c`). npm 11 warned that its postinstall is not covered by allowScripts; the binary was in place anyway |
+| Backend | with `BUN_INSTALL_CACHE_DIR` in scratch: `bun install`, then `bun run prepare`, then `bun run db:generate` | 447 packages; Prisma Client 7.4.2; `bun.lock` unchanged |
+| Frontend | with `COREPACK_HOME` in scratch: `corepack pnpm install --frozen-lockfile --store-dir <scratch>`, then `VITE_API_HOST=http://localhost:3001 corepack pnpm build` | pnpm 10.33.0; `dist/` built with API host `http://localhost:3001`, which `src/services/index.ts` passes over the generated client's default `https://api.realworld.show/api`. The frontend's `prepare` installed git hooks in its own clone only |
+| Serve | `node spikes/static.js <frontend>/dist 3000` | frontend on port 3000 |
+| Reset | stop the backend; delete the SQLite file; `DATABASE_URL=file:<scratch>/data/c1.db bun run db:push`; start `JWT_SECRET=<synthetic> PORT=3001 DATABASE_URL=… bun run dev` (upstream's `make run`, with a scratch secret); seed `POST /api/users` for `tf-author` through the API | API on port 3001; seed returned 201 |
+
+**Reset verified.**
+- *Before reset:* the live run's article and its `tf-ref` tag were present.
+- *After deleting the database and pushing the schema:* the author's profile answered 404 and sign-in 401.
+- *After seeding:* profile 200, sign-in 200, 0 articles, no tags. That state is byte-identical to the first reset's.
+- Prisma created no cache outside scratch.
+
+### Ground truth from the live run, frozen before recording [F]
+
+The expectations are in `expected-c1.json`, frozen at 2026-11-24T16:39Z: SHA-256 `02c6d8ad61cc644f85ccf769a3585c2c28cd036a6c36d451bcfecaf2ed51537d`. The live run made the draft's 10 steps and these exchanges on `http://localhost:3001`:
+
+| # | Exchange | Status | Caused by |
+|---|---|---|---|
+| 1 | `GET /api/articles?limit=10&offset=0` | 200 | page load |
+| 2 | `GET /api/tags` | 200 | page load |
+| 3 | `POST /api/users/login` | 200 | step 4 |
+| 4 | `GET /api/articles?limit=10&offset=0` | 200 | step 4 (the feed after sign-in) |
+| 5 | `GET /api/tags` | 200 | step 4 |
+| 6 | `POST /api/articles` `{"article":{title, description, body, "tagList":["tf-ref"]}}` | 201 | step 10 |
+| 7 | `GET /api/articles/{slug}` | 200 | step 10 (the article page) |
+| 8 | `GET /api/articles/{slug}/comments` | 200 | step 10 |
+| 9 | `GET /api/profiles/tf-author` | 200 | step 10 |
+
+- **The slug.** That run's publish returned `TraceForge-reference-article-8301cc60`, and the browser opened `http://localhost:3000/#/article/TraceForge-reference-article-8301cc60`.
+- **The URL check is relative to that run's slug.** The C1 observer records the slug the page received from the publish response (`publish_response`). The checker requires exactly one such record, requires the slug to match `^TraceForge-reference-article-[0-9a-f]{8}$`, and builds the expected page URL from that slug.
+- **The final page.** Heading "TraceForge reference article"; tags `["tf-ref"]`; author link "tf-author" twice. The author-only "Edit article" and "Delete article" controls appear twice each, because the article meta block is rendered twice. There is no editor field, no password field and no "Publish Article" button.
+- **The checker.** It passes the live page on 15 of 15 checks, and fails the pre-publication editor, captured just before Publish, on 8 of them.
+
+**Differences from the draft's C1:**
+- Exchanges 4–5 are confirmed: the feed and the tags reload after sign-in.
+- Exchange 9 is new.
+- The slug keeps the title's letter case.
+- The author link and the Edit and Delete controls appear twice.
+- Step 9's Enter is recorded as its own action, so 10 steps make 11 actions.
+- The secret is `TF_SECRET_STEP_3`, as the draft expected.
+
+### Recording and generation, once [F]
+
+- **Recording:** 59 records and 9 API exchanges, all bodies captured; 21 distinct secret values were replaced.
+- **Actions:** 11 recorded. 10 had a locator verified before the action, and 1 is unresolved.
+- **Generation: INCOMPLETE.** 10 of the 11 recorded actions became steps, with 9 fixtures and 0 missing. One step was omitted: **generated step 10 (record 42), the Enter press in "Tags"**, with the reason "Press has no verified locator: the page changed before the target could be verified".
+- **Other generator output:**
+  - 5 answered requests are listed as of uncertain cause: the feed and tags after sign-in, and the article, comments and profile after publish.
+  - 3 other-origin warnings: `code.ionicframework.com`, `fonts.googleapis.com` and `fonts.gstatic.com`.
+- **Handler times:** the slowest capturing handler took **3.30 ms**, which is above A29's 2 ms; the slowest intent handler took 1.50 ms. This is one recording, and it was not investigated.
+
+### Replay, once, unchanged [F]
+
+The backend was stopped and confirmed gone: port 3001 free, no `bun.exe`, and the API not answering. A connection-counting listener then took port 3001, and `spikes/static.js` served `dist` alone on 3000. The command, in the project directory:
+
+```
+TF_BASE=http://localhost:3000 TF_REPLAY_LOG=<scratch>/replay.ndjson NODE_PATH=<repo>/spikes/replay/node_modules \
+PLAYWRIGHT_NO_COPY_PROMPT=1 TF_SECRET_STEP_3=<synthetic password> \
+NODE_OPTIONS='--require "<scratch>/observer-c1.cjs"' TF_OBSERVER_OUT=<scratch>/observer.ndjson TF_OBSERVER_RUN=<run> \
+node <repo>/spikes/replay/node_modules/@playwright/test/cli.js test --reporter=json --output <scratch>/results --trace off
+```
+
+The secret is passed the way `traceforge verify` passes it, through `TF_SECRET_STEP_3`, with `PLAYWRIGHT_NO_COPY_PROMPT=1` and `--trace off`.
+
+**Results:**
+- **The run.** Playwright 1.65.1: **failed** after 1,332 ms.
+- **The first failure**, preserved: step "10 NOT GENERATED press", with the message "the step at record 42 was not generated: Press has no verified locator: the page changed before the target could be verified".
+- **How far it got.** Steps 1–9 ran, and fixtures 1–5 were served (feed, tags, sign-in, feed, tags). Fixtures 6–9 were never requested.
+- **The observer.** 6 records, all of this run: two `hooked`, `browser_launched`, `context_created`, `final` and `context_closing`. **Exactly 1 outcome record**, of `http://localhost:3000/#/article/create`, and 0 publish responses.
+- **Validation fails on 9 checks:**
+  - no publish response;
+  - the page is the editor, not the article;
+  - no heading, tags or author links;
+  - 0 Edit and 0 Delete controls;
+  - the editor fields are present;
+  - the Publish button is present.
+
+| | Expected (frozen) | Observed in replay |
+|---|---|---|
+| Page | `#/article/{slug from this run's publish}` | `#/article/create` (the editor) |
+| Publish response | one, 201, slug of the frozen form | none: the publish was never made |
+| Heading, tags, author | "TraceForge reference article", `tf-ref`, "tf-author" ×2 | none |
+| Edit / Delete controls | 2 / 2 | 0 / 0 |
+| Editor fields, Publish button | absent | Title, Description and Body filled; Tags holding the text `tf-ref` with no tag added; Publish present |
+
+- **The backend was unreachable:** the listener on port 3001 counted **0 connections**. The static server saw 12 files, 1 page and 0 unexpected requests, so 0 API requests reached it.
+- **Generated files** were identical before and after (8 files, none added):
+
+| File | SHA-256 |
+|---|---|
+| `.gitignore` | `530dd6b8d3f53b913011bbb13f349ff2bac3ee14401292408daf41f15ebeb9b3` |
+| `README.md` | `e2941951c9420af83e8613b5e52d4a2542d8944f9906d064d825b83f91633de6` |
+| `flow.fixtures.json` | `b263ba1ef125499debc41414f760213f6b401b2657992b24250dad5e52a8c4d5` |
+| `flow.spec.ts` | `0f568b0b22871364f9ba2137fb5b9b6dc8b0bb43cec51a742759c16d8befe05c` |
+| `package.json` | `ecfbc1126157fb04e0c63b3895d8aba7ed4ed91569af9833b5f5cce31079f32f` |
+| `playwright.config.ts` | `63225b8986e57449c0b6d572c38b41db23720245eadfd2659a1523a337300bca` |
+| `traceforge-report.json` | `acaa407c8af7f66ec01bea62008e97cfb96347a55b99f6dd73ebc658976384f2` |
+| `traceforge-routes.ts` | `d7cee74f89b2cd6c65700d0587460abc217fcc7b54402140e9475bb0bd11a7f5` |
+
+- **Traffic:**
+  - *Page requests blocked by routing:* two stylesheets, from `code.ionicframework.com` and `fonts.googleapis.com`, aborted inside the browser (`blocked_origin`).
+  - *Unmeasured:* browser-owned traffic, because no network sampling ran; and UDP, QUIC and DNS.
+
+### Product findings, preserved and not patched
+
+1. **The first blocker is the Enter that adds a tag.** The press is recorded, but its locator is not verified, because the page changes (the tag is added) before the check. So the step is not generated, and the unchanged test stops there. C1 as generated cannot pass A3 or A4.
+2. **The article slug is redacted as a secret.** In the fixtures, the publish response's `article.slug` is `{{secret:18}}`, and the article, comments and profile paths use the same placeholder. Replay serves recorded bodies as they were recorded. A replay that got past the publish would therefore navigate to `#/article/{{secret:18}}`, and the checker's slug-form check would fail it. This was not observed, because the replay stopped earlier.
+3. **The capture handler took 3.30 ms in this recording**, against A29's 2 ms limit. One run, not investigated.
