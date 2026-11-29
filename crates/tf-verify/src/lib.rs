@@ -424,6 +424,13 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         reasons.push("the project comes from a recovered session; replay it only with explicit permission (--allow-recovered). The result is never a trusted pass".into());
     }
     let modules = opts.modules.clone().unwrap_or_else(|| project.join("node_modules"));
+    let modules = match std::path::absolute(&modules) {
+        Ok(path) => path,
+        Err(e) => {
+            reasons.push(format!("could not resolve the Playwright modules directory: {e}"));
+            modules
+        }
+    };
     let cli = modules.join("@playwright/test/cli.js");
     run.playwright = std::fs::read_to_string(modules.join("@playwright/test/package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| text(&v["version"]).to_string()).unwrap_or_default();
     let wanted = text(&gen["session"]["locator_engine"]).strip_prefix("playwright ").unwrap_or("");
