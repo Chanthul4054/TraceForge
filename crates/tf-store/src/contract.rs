@@ -34,12 +34,11 @@ fn text(s: &Session) -> String {
 
 /// Panics with a message if `store` breaks the contract. `store` must be empty.
 pub fn check<S: SessionStore>(store: &S) {
-    // A session being written is quarantined: listed as such, and refused to readers.
+    // A session being written is quarantined: refused to readers.
     let mut red = Redactor::new();
     let mut sink = store.create("a").unwrap();
     record(&mut sink, &mut red);
     assert!(matches!(store.load("a"), Err(SessionError::Quarantined(_))), "an unfinalised session must not load");
-    assert_eq!(store.quarantined(), vec!["a".to_string()]);
 
     // Finalised: records come back in order, attributed, and without the secret that was named late.
     sink.finalize(&mut red).unwrap();
