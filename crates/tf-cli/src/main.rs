@@ -79,16 +79,16 @@ fn verify(args: &[String]) -> ExitCode {
     let (mut dir, mut opts, mut bad) = (None, tf_verify::Options::default(), false);
     let mut args = args.iter();
     while let Some(a) = args.next() {
-        match (a.as_str(), a.starts_with("--").then(|| args.next()).flatten()) {
-            ("--allow-recovered", _) => opts.allow_recovered = true,
-            ("--base", Some(v)) => opts.base = Some(v.clone()),
-            ("--playwright", Some(v)) => opts.modules = Some(PathBuf::from(v)),
-            ("--timeout", Some(v)) => match v.parse::<f64>() {
-                Ok(s) if s.is_finite() && s > 0.0 => opts.timeout = Duration::from_secs_f64(s),
+        match a.as_str() {
+            "--allow-recovered" => opts.allow_recovered = true,
+            "--base" => match args.next() { Some(v) => opts.base = Some(v.clone()), None => bad = true },
+            "--playwright" => match args.next() { Some(v) => opts.modules = Some(PathBuf::from(v)), None => bad = true },
+            "--timeout" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                Some(s) if s.is_finite() && s > 0.0 => opts.timeout = Duration::from_secs_f64(s),
                 _ => bad = true,
             },
-            (s, _) if s.starts_with("--") || dir.is_some() => bad = true,
-            (s, _) => dir = Some(PathBuf::from(s)),
+            s if s.starts_with("--") || dir.is_some() => bad = true,
+            s => dir = Some(PathBuf::from(s)),
         }
     }
     let Some(dir) = dir.filter(|_| !bad) else {
