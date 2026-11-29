@@ -5,8 +5,6 @@
 [![GitHub stars](https://img.shields.io/github/stars/Chanthul4054/TraceForge)](https://github.com/Chanthul4054/TraceForge/stargazers) [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](Cargo.toml) [![Build: from source](https://img.shields.io/badge/build-from%20source-lightgrey)](#quick-start) [![Workspace version: 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](Cargo.toml)
 <!-- TODO: Replace the build-from-source badge with the Windows build status when a CI workflow is available. -->
 
-> **Demo preview** · Sign in → add Gamma → stop the backend → replay → `PASSED`.
-<!-- TODO: Replace the preview line with ![TraceForge replaying with the API stopped](docs/assets/replay.gif). Record an 8-second cut: 0–2s show Gamma added in Chrome, 2–3s stop the API terminal, 3–5s show the verify command against the static frontend, 5–8s cut to PASSED and the six required calls answered. -->
 
 TraceForge turns a Chrome session into a Playwright test, the API fixtures it needs, and a report showing what replayed. **Windows 11 · Google Chrome · pre-beta · builds from source.**
 
