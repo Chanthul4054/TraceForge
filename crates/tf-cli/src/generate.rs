@@ -28,7 +28,10 @@ pub fn generate(session_dir: &Path, out: Option<&Path>, allow_recovered: bool) -
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     // A README or .gitignore a person put in a folder TraceForge wrote (before it generated those two) is theirs.
     let kept: Vec<&'static str> = [tf_codegen::README, tf_codegen::GITIGNORE].into_iter()
-        .filter(|n| std::fs::read_to_string(out.join(n)).is_ok_and(|t| !t.lines().next().unwrap_or("").contains(tf_codegen::GENERATED_MARK)))
+        .filter(|n| match std::fs::read_to_string(out.join(n)) {
+            Ok(text) => !text.lines().next().unwrap_or("").contains(tf_codegen::GENERATED_MARK),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
         .collect();
     // A project left by an earlier run must not outlive a generation that produced none.
     // Nor may a replay result: it described the files that are about to be replaced.

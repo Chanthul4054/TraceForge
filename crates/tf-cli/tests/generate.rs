@@ -157,6 +157,12 @@ fn quarantined_and_recovered_sessions_through_the_binary() {
     let (code, text) = traceforge(&["generate", &good.to_string_lossy()]);
     assert!(code == 0 && text.starts_with("COMPLETE") && text.contains("has not been run"), "{text}");
 
+    let readme = good.join("playwright/README.md");
+    let notes = [0xff, 0xfe, b'H', 0, b'i', 0];
+    std::fs::write(&readme, notes).unwrap();
+    assert_eq!(traceforge(&["generate", &good.to_string_lossy()]).0, 0);
+    assert_eq!(std::fs::read(readme).unwrap(), notes);
+
     let crashed = write_session(&store, "crashed", false);
     let dir = crashed.to_string_lossy().into_owned();
     let (code, text) = traceforge(&["generate", &dir]);
