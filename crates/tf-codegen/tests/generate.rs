@@ -297,6 +297,19 @@ fn t08_repeated_requests_to_one_endpoint_get_their_own_answers_in_order() {
 }
 
 #[test]
+fn overlapping_calls_receive_responses_in_request_start_order() {
+    let mut b = B::new();
+    let fast = b.api("GET", "/items", None, "second", Attribution::PageLoad);
+    let slow = b.api("GET", "/items", None, "first", Attribution::PageLoad);
+    b.0[slow as usize - 1].wall_ms = b.0[fast as usize - 1].wall_ms - 10.0;
+    let g = gen(&b.end());
+    let call = json!({"method": "GET", "url": format!("{ORIGIN}/items")});
+    let out = drive(&g, "overlap", json!([call, call]));
+    assert_eq!(out["got"][0]["body"], "first");
+    assert_eq!(out["got"][1]["body"], "second");
+}
+
+#[test]
 fn t09_matching_is_exact_except_where_the_recording_was_redacted() {
     let mut b = B::new();
     let go = b.act(ActionKind::Click, "Go", None);

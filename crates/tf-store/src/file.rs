@@ -18,7 +18,24 @@ pub const FINAL: &str = "session.ndjson";
 const TMP: &str = "session.ndjson.tmp";
 const SCRUB_TMP: &str = "session.partial.tmp";
 
+// The lock must survive replacement of the partial file during rescrub.
+#[cfg(windows)]
+fn session_lock(dir: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
+    File::options().read(true).write(true).create_new(true)
+        .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(dir.join("session.lock"))
+}
+
+#[cfg(not(windows))]
+fn session_lock(dir: &Path) -> io::Result<File> {
+    let lock = File::open(dir)?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
 pub struct SessionWriter {
+    lock: File,
     dir: PathBuf,
     /// `None` only if the partial file could not be reopened after a rewrite; appends then fail.
     file: Option<File>,
@@ -32,7 +49,11 @@ pub struct SessionWriter {
 impl SessionWriter {
     pub fn create(dir: &Path) -> io::Result<SessionWriter> {
         std::fs::create_dir_all(dir)?;
-        Ok(SessionWriter { dir: dir.to_path_buf(), file: Some(File::create(dir.join(PARTIAL))?), records: 0, rescrubs: 0, last_rescrub: (Instant::now(), Duration::ZERO) })
+        let lock = session_lock(dir)?;
+        if dir.join(FINAL).exists() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "session already finalized"));
+        }
+        Ok(SessionWriter { lock, dir: dir.to_path_buf(), file: Some(File::create_new(dir.join(PARTIAL))?), records: 0, rescrubs: 0, last_rescrub: (Instant::now(), Duration::ZERO) })
     }
 
     /// The only way onto disk: a record that has been through the redactor.
@@ -83,7 +104,7 @@ impl SessionWriter {
     /// Turn the partial file into the session file. Two streaming passes, so a long session is never
     /// held in memory with its bodies.
     pub fn finalize(self, redactor: &mut Redactor) -> io::Result<PathBuf> {
-        let SessionWriter { dir, file, .. } = self;
+        let SessionWriter { dir, file, lock: _lock, .. } = self;
         drop(file);
         finalize_dir(&dir, redactor)
     }
@@ -100,14 +121,16 @@ fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
         // Pass 2: apply attribution and seal each record again, now with every secret the session revealed.
         let tmp = dir.join(TMP);
         let mut out = BufWriter::new(File::create(&tmp)?);
-        for line in BufReader::new(File::open(&partial)?).lines() {
-            let sealed = match plan.seal(&line?, redactor) {
-                Ok(Some(sealed)) => sealed,
-                Ok(None) => continue,
+        let mut lines = BufReader::new(File::open(&partial)?).lines().enumerate().peekable();
+        while let Some((index, line)) = lines.next() {
+            let line = line?;
+            let sealed = match plan.seal(&line, redactor) {
+                Ok(sealed) => sealed,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && lines.peek().is_none() => continue,
                 Err(e) => {
                     drop(out);
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
+                    return Err(io::Error::new(e.kind(), format!("line {}: {e}", index + 1)));
                 }
             };
             out.write_all(sealed.as_bytes())?;
@@ -125,6 +148,16 @@ fn is_quarantined(dir: &Path) -> bool {
     dir.join(PARTIAL).exists() && !dir.join(FINAL).exists()
 }
 
+fn lock_interrupted(dir: &Path) -> Result<File, SessionError> {
+    if is_quarantined(dir) {
+        let lock = session_lock(dir).map_err(SessionError::Io)?;
+        if is_quarantined(dir) {
+            return Ok(lock);
+        }
+    }
+    Err(SessionError::NotQuarantined(dir.to_path_buf()))
+}
+
 /// Rebuild a session from an interrupted recording.
 ///
 /// Every record goes through the whole rule set again with a fresh redactor (two passes: learn, then apply),
@@ -134,9 +167,7 @@ fn is_quarantined(dir: &Path) -> bool {
 /// again (`rescrub_if_due` keeps that window short while recording, it cannot close it). So the session is
 /// marked with a `recovered_session` warning and ends with reason `interrupted`.
 pub fn recover(dir: &Path) -> Result<PathBuf, SessionError> {
-    if !is_quarantined(dir) {
-        return Err(SessionError::NotQuarantined(dir.to_path_buf()));
-    }
+    let _lock = lock_interrupted(dir)?;
     let (partial, tmp) = (dir.join(PARTIAL), dir.join(SCRUB_TMP));
     let rebuilt = (|| -> io::Result<Redactor> {
         let mut out = BufWriter::new(File::create(&tmp)?);
@@ -162,15 +193,14 @@ pub fn recover(dir: &Path) -> Result<PathBuf, SessionError> {
 /// files a recorder writes, and removes the directory only if nothing else is in it.
 /// This is an ordinary delete: the blocks stay on the disk until the file system reuses them.
 pub fn discard(dir: &Path) -> Result<(), SessionError> {
-    if !is_quarantined(dir) {
-        return Err(SessionError::NotQuarantined(dir.to_path_buf()));
-    }
+    let lock = lock_interrupted(dir)?;
     for name in [SCRUB_TMP, TMP, PARTIAL] {
         match std::fs::remove_file(dir.join(name)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(SessionError::Io(e)),
             _ => {}
         }
     }
+    drop(lock);
     let _ = std::fs::remove_dir(dir); // fails, correctly, if anything else is in there
     Ok(())
 }
@@ -191,7 +221,15 @@ pub fn load_session(dir: &Path) -> Result<Vec<Record>, SessionError> {
 
 /// Session directories under `root` that were never finalised.
 pub fn quarantined(root: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| is_quarantined(d)).collect()
+    std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|dir| {
+        if !is_quarantined(dir) {
+            return false;
+        }
+        #[cfg(windows)]
+        { !dir.join("session.lock").exists() }
+        #[cfg(not(windows))]
+        { session_lock(dir).is_ok() }
+    }).collect()
 }
 
 /// The file backend as a `SessionStore`: `root` holds one directory per session, named by its id.
@@ -291,7 +329,9 @@ mod tests {
         // Before finalisation: the secret written before it was labelled is on disk, and the session is unusable.
         assert!(std::fs::read_to_string(d.join(PARTIAL)).unwrap().contains(LOW));
         assert!(matches!(load_session(&d), Err(SessionError::Quarantined(_))));
-        assert!(quarantined(d.parent().unwrap()).contains(&d));
+        assert!(!quarantined(d.parent().unwrap()).contains(&d));
+        assert!(discard(&d).is_err());
+        assert!(recover(&d).is_err());
 
         let path = w.finalize(&mut red).unwrap();
         assert_eq!(path, d.join(FINAL));
@@ -432,6 +472,31 @@ mod tests {
         assert_eq!((action(1).resolution, action(1).locator()), (changed, None));
         assert!(matches!(action(2).resolution, Resolution::Unresolved { ref reason } if reason.contains("recording ended")), "{:?}", action(2).resolution);
         assert_eq!(recs.len(), 5, "the result records stay as evidence");
+    }
+
+    #[test]
+    fn malformed_interior_record_prevents_publication() {
+        let d = dir("interior");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        w.file.as_mut().unwrap().write_all(b"{bad}\n").unwrap();
+        write(&mut w, &mut red, 2, 0.0, click(1));
+        assert!(w.finalize(&mut red).is_err());
+        assert!(d.join(PARTIAL).exists() && !d.join(FINAL).exists());
+    }
+
+    #[test]
+    fn schema_names_and_tags_survive_rescrubbing() {
+        let d = dir("schema");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        write(&mut w, &mut red, 1, 0.0, click(1));
+        write(&mut w, &mut red, 2, 1.0, Event::Navigation { url: "http://a.test/resolution".into() });
+        red.header("api-key", "resolution");
+        red.header("api-key", "navigation");
+        assert!(w.rescrub_if_due(&mut red));
+        w.finalize(&mut red).unwrap();
+        let records = load_session(&d).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(matches!(records[1].event, Event::Navigation { ref url } if url.contains("{{secret:")));
     }
 
     #[test]

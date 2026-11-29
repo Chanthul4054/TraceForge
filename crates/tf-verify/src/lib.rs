@@ -9,7 +9,7 @@
 //! * Nothing here talks to a network. Playwright must already be installed; it is never downloaded.
 pub mod job;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const REPORT: &str = "traceforge-replay.json";
 const GENERATION_REPORT: &str = "traceforge-report.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The replay ran to its end and every required check held.
@@ -74,7 +74,7 @@ pub struct Run {
     pub total_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub status: Status,
     /// True only for `passed`: the test was executed and everything the recording holds was checked.
@@ -424,6 +424,13 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         reasons.push("the project comes from a recovered session; replay it only with explicit permission (--allow-recovered). The result is never a trusted pass".into());
     }
     let modules = opts.modules.clone().unwrap_or_else(|| project.join("node_modules"));
+    let modules = match std::path::absolute(&modules) {
+        Ok(path) => path,
+        Err(e) => {
+            reasons.push(format!("could not resolve the Playwright modules directory: {e}"));
+            modules
+        }
+    };
     let cli = modules.join("@playwright/test/cli.js");
     run.playwright = std::fs::read_to_string(modules.join("@playwright/test/package.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| text(&v["version"]).to_string()).unwrap_or_default();
     let wanted = text(&gen["session"]["locator_engine"]).strip_prefix("playwright ").unwrap_or("");
@@ -460,15 +467,44 @@ pub fn verify(project: &Path, opts: &Options) -> Report {
         r
     };
     // A value a person supplied for a secret field is theirs: it must not come back out in a report.
-    let mut out = serde_json::to_string_pretty(&report).unwrap();
-    for s in &supplied_secrets(opts) {
-        let quoted = serde_json::to_string(s).unwrap();
-        out = out.replace(&quoted[1..quoted.len() - 1], "{{secret:supplied}}");
-    }
+    redact_report(&mut report, &supplied_secrets(opts));
+    let out = serde_json::to_string_pretty(&report).unwrap();
     if let Err(e) = std::fs::write(project.join(REPORT), out + "\n") {
         report.warnings.push(format!("the replay report could not be written: {e}"));
     }
     report
+}
+
+fn redact_report(report: &mut Report, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    fn redact(value: &mut Value, secrets: &[String]) {
+        match value {
+            Value::String(text) => {
+                let mut rest = text.as_str();
+                let mut clean = String::new();
+                while let Some((at, secret)) = secrets.iter().filter_map(|s| rest.find(s).map(|i| (i, s)))
+                    .min_by_key(|(i, s)| (*i, std::cmp::Reverse(s.len()))) {
+                    clean.push_str(&rest[..at]);
+                    clean.push_str("{{secret:supplied}}");
+                    rest = &rest[at + secret.len()..];
+                }
+                clean.push_str(rest);
+                *text = clean;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| redact(v, secrets)),
+            Value::Object(fields) => fields.values_mut().for_each(|v| redact(v, secrets)),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(&*report).expect("report serializes");
+    for (key, field) in value.as_object_mut().unwrap() {
+        if key != "status" {
+            redact(field, secrets);
+        }
+    }
+    *report = serde_json::from_value(value).expect("redaction preserves report types");
 }
 
 /// Values supplied for secret fields (`TF_SECRET_*`), from this process's environment or the options.
@@ -649,6 +685,16 @@ mod tests {
         let r = judge(&gen(), &[], &Run { errors: vec!["Error: Cannot find module".into()], ..Default::default() });
         assert_eq!(r.status, Status::Blocked);
         assert!(r.blocked_reasons[0].contains("Cannot find module"));
+    }
+
+    #[test]
+    fn report_redaction_preserves_types_and_cleans_returned_diagnostics() {
+        let mut report = empty(&gen(), &Run::default(), Status::Blocked);
+        report.blocked_reasons.push("blocked at 0".into());
+        redact_report(&mut report, &["0".into(), "blocked".into()]);
+        assert_eq!(report.status, Status::Blocked);
+        assert_eq!(report.timing_ms["total"], 0);
+        assert_eq!(report.blocked_reasons, ["{{secret:supplied}} at {{secret:supplied}}"]);
     }
 
     #[test]

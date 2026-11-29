@@ -1448,3 +1448,11 @@ async fn reference_flow_t1() {
         assert_ne!(code, 0, "validation fails with {name}");
     }
 }
+
+#[test]
+fn allow_recovered_consumes_no_argument() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_traceforge"))
+        .args(["verify", "--allow-recovered", "missing-project", "--timeout", "5"])
+        .output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "valid options must reach verification");
+}
