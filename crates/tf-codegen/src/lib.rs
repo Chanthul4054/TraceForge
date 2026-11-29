@@ -324,8 +324,13 @@ pub fn generate(session: &Session, opts: &Options) -> Generation {
     let mut waits: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut other_origins: BTreeMap<String, u64> = BTreeMap::new(); // origin -> first record that used it
     let mut frontend: BTreeSet<String> = BTreeSet::new(); // paths of the application's own files, as recorded
-    for r in recs {
-        let Event::Exchange(e) = &r.event else { continue };
+    // Exchange records are appended on completion, but replay assigns answers on request arrival.
+    let mut exchanges: Vec<_> = recs.iter().filter_map(|r| match &r.event {
+        Event::Exchange(e) => Some((r, e)),
+        _ => None,
+    }).collect();
+    exchanges.sort_by(|(a, _), (b, _)| a.wall_ms.total_cmp(&b.wall_ms));
+    for (r, e) in exchanges {
         // A CORS preflight is the browser asking before a cross-origin fetch/XHR; it is never replayed (Playwright
         // answers the call itself from its fixture), so it is not a resource replay would block.
         let preflight = e.method == "OPTIONS" && e.req_headers.keys().any(|k| k.eq_ignore_ascii_case("access-control-request-method"));
