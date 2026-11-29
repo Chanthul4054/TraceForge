@@ -58,15 +58,14 @@ fn rows(db: &Connection, id: &str) -> io::Result<Vec<(i64, String)>> {
 fn empty_log(db: &Connection) {
     let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
-/// The stored records become the session: attributed, sealed again, torn ones dropped, state `final`.
+/// Publish the attributed, sealed records together after every row has been validated.
 fn finalize_in(tx: &Transaction, id: &str, redactor: &mut Redactor) -> io::Result<()> {
     let stored = rows(tx, id)?;
     let plan = Finalizer::new(stored.iter().map(|r| r.1.clone()));
     for (n, json) in &stored {
-        match plan.seal(json, redactor)? {
-            Some(sealed) if sealed == *json => {}
-            Some(sealed) => { tx.execute("UPDATE records SET json = ?3 WHERE session_id = ?1 AND n = ?2", params![id, n, sealed]).map_err(sql)?; }
-            None => { tx.execute("DELETE FROM records WHERE session_id = ?1 AND n = ?2", params![id, n]).map_err(sql)?; }
+        let sealed = plan.seal(json, redactor)?;
+        if sealed != *json {
+            tx.execute("UPDATE records SET json = ?3 WHERE session_id = ?1 AND n = ?2", params![id, n, sealed]).map_err(sql)?;
         }
     }
     tx.execute("UPDATE sessions SET state = 'final' WHERE id = ?1", [id]).map_err(sql)?;
@@ -353,7 +352,7 @@ mod tests {
     /// that does not parse is treated the same way: dropped at finalisation, never fatal. And a finalisation
     /// that fails changes nothing.
     #[test]
-    fn a_damaged_row_is_dropped_and_a_failed_finalisation_changes_nothing() {
+    fn a_damaged_row_prevents_publication() {
         let db = path("damaged");
         let store = SqliteStore::new(&db);
         let (mut sink, mut red) = (store.create("s").unwrap(), Redactor::new());
@@ -364,12 +363,12 @@ mod tests {
         // A transaction that is abandoned, as a killed finalisation would be.
         {
             let tx = sink.db.transaction().unwrap();
-            finalize_in(&tx, "s", &mut red).unwrap();
+            assert!(finalize_in(&tx, "s", &mut red).is_err());
         }
         assert!(matches!(store.load("s"), Err(SessionError::Quarantined(_))), "not published");
         assert_eq!(rows(&sink.db, "s").unwrap().len(), 3, "and nothing removed");
-        sink.finalize(&mut red).unwrap();
-        assert_eq!(store.load("s").unwrap().records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(sink.finalize(&mut red).is_err());
+        assert!(matches!(store.load("s"), Err(SessionError::Quarantined(_))));
     }
 
     #[test]

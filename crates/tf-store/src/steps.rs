@@ -33,10 +33,10 @@ impl Finalizer {
     }
 
     /// Pass 2, one stored line: attribution applied, pending actions settled, sealed again with every secret the
-    /// session revealed. `None` for a torn line. An error if the result would not parse: never publish a session
+    /// session revealed. A truncated input returns UnexpectedEof. Never publish a session
     /// a reader cannot read.
-    pub fn seal(&self, line: &str, redactor: &mut Redactor) -> io::Result<Option<String>> {
-        let Ok(mut r) = serde_json::from_str::<Record>(line) else { return Ok(None) };
+    pub fn seal(&self, line: &str, redactor: &mut Redactor) -> io::Result<String> {
+        let mut r: Record = serde_json::from_str(line)?;
         if let Event::Exchange(e) = &mut r.event {
             if let Some(a) = self.attribution.get(&r.seq) {
                 e.attribution = a.clone();
@@ -55,7 +55,7 @@ impl Finalizer {
         if serde_json::from_str::<Record>(sealed.as_str()).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("record {} is not valid after the final redaction pass; session left quarantined", r.seq)));
         }
-        Ok(Some(sealed.as_str().to_string()))
+        Ok(sealed.as_str().to_string())
     }
 }
 

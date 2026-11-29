@@ -389,16 +389,69 @@ impl Redactor {
         }
     }
 
-    /// The gate before disk. Hunts every known secret across the whole serialized record,
-    /// which also catches a secret learned from a later field of the same record.
+    // Record field names and enum discriminants belong to the wire format. Header and
+    // attribute maps, on the other hand, contain names supplied by the application.
+    fn scrub_fields(&mut self, value: &mut Value, parent: Option<&str>) {
+        match value {
+            Value::Object(fields) if matches!(parent, Some("req_headers" | "res_headers" | "attrs")) => {
+                for (key, mut data) in std::mem::take(fields) {
+                    self.scrub_fields(&mut data, None);
+                    fields.insert(self.scrub(&key), data);
+                }
+            }
+            Value::Object(fields) => {
+                let event = fields.get("kind").and_then(Value::as_str);
+                let ended = parent == Some("record") && event == Some("session_ended");
+                let warning = parent == Some("record") && event == Some("warning");
+                for (key, data) in fields {
+                    let discriminator = matches!((parent, key.as_str()),
+                        (Some("record"), "kind" | "action") | (Some("locators"), "kind")
+                        | (Some("resolution"), "status" | "when") | (Some("body"), "state")
+                        | (Some("completion"), "how") | (Some("attribution"), "outcome" | "basis"))
+                        || (ended && key == "reason") || (warning && key == "code");
+                    if !discriminator {
+                        self.scrub_fields(data, parent.map(|_| key.as_str()));
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.scrub_fields(item, parent)),
+            Value::String(s) => *s = self.scrub(s),
+            _ => {}
+        }
+    }
+
+    fn scrub_json(&mut self, value: &mut Value) {
+        let is_record = value.get("seq").is_some() && value.get("wall_ms").is_some() && value.get("kind").is_some();
+        self.scrub_fields(value, is_record.then_some("record"));
+    }
+
+    /// Seal a record with every secret learned so far, preserving the session schema.
     pub fn seal<T: Serialize>(&mut self, record: &T) -> Redacted {
-        Redacted(self.scrub(&serde_json::to_string(record).expect("record serializes")))
+        if self.known.is_empty() {
+            return Redacted(serde_json::to_string(record).expect("record serializes"));
+        }
+        let mut value = serde_json::to_value(record).expect("record serializes");
+        self.scrub_json(&mut value);
+        Redacted(value.to_string())
     }
 
     /// Layer 3: rewrite a whole session with every secret learned during it. Run before a session is
     /// finalised or exported. Closes the case where a secret was written before it was first labelled.
     pub fn finalize(&mut self, session_text: &str) -> String {
-        self.scrub(session_text)
+        if !session_text.trim_start().starts_with('{') {
+            return self.scrub(session_text);
+        }
+        session_text.split_inclusive('\n').map(|line| {
+            match serde_json::from_str::<Value>(line) {
+                Ok(mut value) if value.is_object() => {
+                    self.scrub_json(&mut value);
+                    let mut out = value.to_string();
+                    if line.ends_with('\n') { out.push('\n'); }
+                    out
+                }
+                _ => self.scrub(line),
+            }
+        }).collect()
     }
 }
 

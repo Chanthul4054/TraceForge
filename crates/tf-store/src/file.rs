@@ -121,14 +121,16 @@ fn finalize_dir(dir: &Path, redactor: &mut Redactor) -> io::Result<PathBuf> {
         // Pass 2: apply attribution and seal each record again, now with every secret the session revealed.
         let tmp = dir.join(TMP);
         let mut out = BufWriter::new(File::create(&tmp)?);
-        for line in BufReader::new(File::open(&partial)?).lines() {
-            let sealed = match plan.seal(&line?, redactor) {
-                Ok(Some(sealed)) => sealed,
-                Ok(None) => continue,
+        let mut lines = BufReader::new(File::open(&partial)?).lines().enumerate().peekable();
+        while let Some((index, line)) = lines.next() {
+            let line = line?;
+            let sealed = match plan.seal(&line, redactor) {
+                Ok(sealed) => sealed,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && lines.peek().is_none() => continue,
                 Err(e) => {
                     drop(out);
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(e);
+                    return Err(io::Error::new(e.kind(), format!("line {}: {e}", index + 1)));
                 }
             };
             out.write_all(sealed.as_bytes())?;
@@ -470,6 +472,31 @@ mod tests {
         assert_eq!((action(1).resolution, action(1).locator()), (changed, None));
         assert!(matches!(action(2).resolution, Resolution::Unresolved { ref reason } if reason.contains("recording ended")), "{:?}", action(2).resolution);
         assert_eq!(recs.len(), 5, "the result records stay as evidence");
+    }
+
+    #[test]
+    fn malformed_interior_record_prevents_publication() {
+        let d = dir("interior");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        w.file.as_mut().unwrap().write_all(b"{bad}\n").unwrap();
+        write(&mut w, &mut red, 2, 0.0, click(1));
+        assert!(w.finalize(&mut red).is_err());
+        assert!(d.join(PARTIAL).exists() && !d.join(FINAL).exists());
+    }
+
+    #[test]
+    fn schema_names_and_tags_survive_rescrubbing() {
+        let d = dir("schema");
+        let (mut w, mut red) = (SessionWriter::create(&d).unwrap(), Redactor::new());
+        write(&mut w, &mut red, 1, 0.0, click(1));
+        write(&mut w, &mut red, 2, 1.0, Event::Navigation { url: "http://a.test/resolution".into() });
+        red.header("api-key", "resolution");
+        red.header("api-key", "navigation");
+        assert!(w.rescrub_if_due(&mut red));
+        w.finalize(&mut red).unwrap();
+        let records = load_session(&d).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(matches!(records[1].event, Event::Navigation { ref url } if url.contains("{{secret:")));
     }
 
     #[test]
