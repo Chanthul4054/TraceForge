@@ -1,25 +1,24 @@
 # TraceForge
 
-TraceForge records a real user flow in a web application through the Chrome DevTools Protocol. From that recording
-it generates a Playwright test project. The project replays the flow, and every API call the page makes is answered
-from the recording. The backend is never contacted. A call the recording has no answer for is refused and reported.
-`traceforge verify` then runs the project and says, from evidence, whether the replay reproduced the recording.
+TraceForge records a real user flow in a web application through the Chrome DevTools Protocol, then generates
+a Playwright test project. Stop the API server and serve the same frontend build for replay. The generated route
+helper answers intercepted API requests from recorded fixtures or refuses and reports them when no fixture matches.
+`traceforge verify` checks whether the replay reproduced the recording. Backend-off replay does not mean zero
+network traffic: the frontend still serves app files, and Chrome can make connections outside page routing.
 
 Platform: Windows 11 with Google Chrome only. Status: suitable for internal use, not yet for a beta (see
 [docs/DAY7.md](docs/DAY7.md), section 8). There is no packaged binary; build it from source.
 
 The full specification, decisions and evidence are in [docs/DESIGN.md](docs/DESIGN.md). Large parts of DESIGN.md
 sections 4 and 5 describe the planned product (a local UI, `analyze`, `export`, session bundles). The "As built"
-notes there, and this README, describe what exists.
+notes there, and the [README](README.md), describe what exists.
 
 ## What TraceForge guarantees
 
-- **No fetch/XHR call reaches a server during replay.** The generated route helper (`traceforge-routes.ts`) answers
-  each call from the recorded fixtures, or fails it and reports it. It has no code path that passes such a call on.
-  One known exception lies outside the helper: while Playwright closes the browser context at the end of a test,
-  requests the page still makes are held by Chrome and never reach the helper. On one Chrome build such a request
-  reached the server (see [Known limitations](#known-limitations)).
-- **Only the application's own files are fetched**, and only with GET from the base URL. A path under one the
+- **The route helper does not forward intercepted API requests.** It answers them from fixtures or refuses and
+  reports them. During browser-context teardown, a page request may not reach the helper. One tested Chrome build
+  let such a request reach the server (see [Known limitations](#known-limitations)).
+- **Page routing allows GET requests for application files from the base URL.** A path under one the
   recording shows used by API calls is refused, unless the recording saw that exact path as an application file.
   Other origins are blocked. Server-sent events, beacons, WebSockets, other windows or tabs, and redirects to
   another origin or to a refused path are refused.
@@ -37,8 +36,8 @@ What this does not mean:
   frontend; it must be the same build, or one the recording still fits.
 - A pass means the recorded interaction and traffic were reproduced, not that the application is correct. No
   application assertions are generated.
-- TraceForge controls what the page asks for, not what Chrome itself does. Chrome's own connections are outside page
-  routing (see [Known limitations](#known-limitations)).
+- Page routing is not a network firewall. Chrome's own connections are outside page routing, and the teardown
+  exception above is why a replay does not guarantee zero external traffic (see [Known limitations](#known-limitations)).
 - Redaction is best effort (see [Secrets and redaction](#secrets-and-redaction)).
 
 ## Requirements
@@ -419,5 +418,5 @@ file it is in.
 
 ## Licence
 
-Apache-2.0. The vendored Playwright engine is Apache-2.0; see `crates/tf-capture/vendor/PLAYWRIGHT-LICENSE` and
+[Apache-2.0](LICENSE). The vendored Playwright engine is Apache-2.0; see `crates/tf-capture/vendor/PLAYWRIGHT-LICENSE` and
 `PLAYWRIGHT-NOTICE`.

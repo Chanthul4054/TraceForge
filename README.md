@@ -2,11 +2,22 @@
 
 **Record a browser flow. Replay it with the backend off.**
 
-[![GitHub stars](https://img.shields.io/github/stars/Chanthul4054/TraceForge)](https://github.com/Chanthul4054/TraceForge/stargazers) [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](Cargo.toml) [![Build: from source](https://img.shields.io/badge/build-from%20source-lightgrey)](#quick-start) [![Workspace version: 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](Cargo.toml)
-<!-- TODO: Replace the build-from-source badge with the Windows build status when a CI workflow is available. -->
-
+[![GitHub stars](https://img.shields.io/github/stars/Chanthul4054/TraceForge)](https://github.com/Chanthul4054/TraceForge/stargazers) [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE) [![Build: from source](https://img.shields.io/badge/build-from%20source-lightgrey)](#quick-start) [![Workspace version: 0.1.0](https://img.shields.io/badge/version-0.1.0-blue)](Cargo.toml)
 
 TraceForge turns a Chrome session into a Playwright test, the API fixtures it needs, and a report showing what replayed. **Windows 11 · Google Chrome · pre-beta · builds from source.**
+
+## See what a replay verifies
+
+The bundled demo signs in to a sample app, adds **Gamma**, and reads the list again. TraceForge replays the same flow with the API server stopped and the frontend served on a different port.
+
+| Evidence | What the bundled test checks |
+| --- | --- |
+| Replay report verdict | `passed`, with `replay_verified: true` |
+| Browser actions | 7 executed and verified; none missing or failed |
+| Required API responses | All 6 served once from fixtures; no missing fixtures or unexpected requests |
+| Separate network check | 0 connections to the old backend's port and 0 API calls to the frontend server |
+
+This is an illustrative summary of the [demo's assertions](crates/tf-cli/tests/replay.rs), not a new run or a guarantee of zero network traffic. The frontend still serves app files, and Chrome can make connections outside page routing. [Run the demo](#quick-start), view the [Windows CI workflow](.github/workflows/windows-demo.yml), or read the [known limits](CLI.md#known-limitations).
 
 ## Why?
 
@@ -75,7 +86,7 @@ Chrome actions + fetch/XHR
    traceforge-replay.json
 ```
 
-During replay, the frontend server supplies the app files and the generated route helper answers fetch/XHR from fixtures. A pass means the recorded interactions and required traffic matched. Current coverage is single-page Chrome flows. WebSockets, uploads and actions inside frames are unsupported. Chrome can also make its own connections, and one Chrome build allowed a page request through during teardown. [CLI reference and known limitations](CLI.md#known-limitations)
+During replay, the frontend server still supplies the app files. The generated route helper answers intercepted API requests from fixtures or fails them. A pass means the recorded interactions and required traffic matched, not that the application is correct or the machine had no network traffic. Current coverage is single-page Chrome flows. WebSockets, uploads and actions inside frames are unsupported. Chrome can make its own connections outside page routing, and one tested Chrome build let a page request through during teardown. [CLI reference and known limitations](CLI.md#known-limitations)
 
 ## Roadmap
 
