@@ -300,6 +300,16 @@ timeouts: {}", strings(&r["failures"]), r["timeouts"]);
     assert!(project.join("traceforge-replay.json").exists());
     generate(&session, &[]);
     assert!(!project.join("traceforge-replay.json").exists());
+
+    // Export only the original successful replay, not subsequent negative-control
+    // reports or a recording. Do it after the demo has checked its output.
+    if let Some(dir) = std::env::var_os("TF_DEMO_REPORT_DIR") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create demo report directory");
+        let bytes = serde_json::to_vec_pretty(&report).expect("serialize demo report");
+        no_seeded_secret("demo report artifact", &bytes);
+        std::fs::write(dir.join("traceforge-replay.json"), bytes).expect("write demo report artifact");
+    }
 }
 
 const PANEL: &str = r#"<!doctype html><meta charset="utf-8"><title>Panel</title>

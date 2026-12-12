@@ -1,0 +1,64 @@
+name: Windows replay demo
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay-demo:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Record Chrome version
+        run: |
+          $reportDir = Join-Path $env:RUNNER_TEMP 'traceforge-demo'
+          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+          $chrome = @(
+            'C:\Program Files\Google\Chrome\Application\chrome.exe'
+            'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+          if (-not $chrome) { throw 'Google Chrome is not installed on this runner.' }
+          $chrome | ForEach-Object {
+            $file = Get-Item -LiteralPath $_
+            '{0} ({1})' -f $file.VersionInfo.ProductVersion, $file.FullName
+          } | Set-Content -LiteralPath (Join-Path $reportDir 'chrome-version.txt') -Encoding utf8
+          "TF_DEMO_REPORT_DIR=$reportDir" >> $env:GITHUB_ENV
+
+      - name: Install demo dependencies
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci --prefix spikes/replay
+
+      - name: Run the bundled backend-off demo
+        run: |
+          cargo +stable test --locked -p tf-cli --test replay reference_flow_replays_offline_and_is_verified -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Join-Path $env:TF_DEMO_REPORT_DIR 'traceforge-replay.json'
+          if (-not (Test-Path -LiteralPath $report -PathType Leaf)) {
+            throw 'The demo passed but did not export a replay report.'
+          }
+
+      - name: Upload replay evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-replay-demo
+          path: ${{ runner.temp }}/traceforge-demo/
+          if-no-files-found: warn
